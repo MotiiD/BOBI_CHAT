@@ -64,6 +64,15 @@ itself. **History never crosses the queue.**
   replayed to the model on every later turn as though it had said it.
 - **Secrets come from the environment**, via `llm.api_key_env`. Never commit a
   key to `config.json`.
+- **A fatal startup error is logged, always.** `app.log` / `server.log` sit
+  next to `config.json`, written before anything else happens. The app is a
+  `--windowed` PyInstaller build with no console, so this is the only place a
+  config or startup failure is ever visible once packaged (`_fatal()` in
+  `app/main.py`, `server/main.py`).
+- **Model and mode are names on the wire, never values.** The app sends
+  `{"model": "...", "mode": "..."}`; the server resolves both against its own
+  config and falls back on anything it doesn't recognise. A mode's actual
+  system-prompt text never leaves the server.
 
 ## Skills
 
@@ -71,8 +80,11 @@ Load the matching skill before working in that area:
 
 - **message-contract** — request/response JSON, field names, routing, heartbeat
 - **folder-queue** — atomic write, claim-by-move, cleanup
-- **llm-api** — the two adapter methods to fill in, retry rules, error kinds
-- **design-directives** — block types and how they render
+- **llm-api** — the two adapter methods to fill in, retry rules, error kinds,
+  the model/mode picker
+- **design-directives** — block types, how they render, inline `spans`
+- **packaging** — building the two PyInstaller executables, and the gotchas
+  that cost real time the first time around
 
 ## Tests
 

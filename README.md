@@ -44,6 +44,14 @@ responses are routed to the right window and sessions stay separate per client.
 **Chat**
 - Typed response blocks: paragraphs, headings, callouts, code blocks with a
   copy button and language label, dividers.
+- Inline **bold** and `code` within a paragraph, heading, or callout — sent as
+  styled spans, not markup, so the front end still never parses text.
+- A model picker and a mode picker (Default, Code, Explain, ... — whatever
+  `server/config.json` defines) right in the composer. Retry resends under the
+  same model and mode the turn was originally sent with.
+- Right-to-left languages (Hebrew, Arabic) lay out correctly — the composer,
+  bubbles, and rendered blocks all pick direction per-message rather than
+  assuming left-to-right.
 - A thinking indicator with a live elapsed-time counter, so a slow model looks
   slow rather than broken.
 - Failed turns render as an error box with a **Retry** button that resends the
@@ -250,15 +258,15 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-124 tests, standard library only, no network access required.
+141 tests, standard library only, no network access required.
 
 | File | Covers |
 |---|---|
 | `test_routing.py` | Response routing, foreign `client_id` rejection, session auto-creation, history persistence, multi-session isolation |
 | `test_context.py` | Token estimation, the token budget (including the regression test that twenty short turns are *not* evicted), output reservation, oversized-message truncation, summarization-on-eviction, UTF-8 round-tripping, and an end-to-end proof that the two windows diverge |
 | `test_llm_client.py` | The HTTP client against a real local server: happy path, retry and backoff, `Retry-After`, timeouts that must not retry, malformed bodies, and that the API key never appears in an error |
-| `test_blocks.py` | Text-to-blocks parsing: fences, headings, dividers, callout styles, unclosed fences |
-| `test_server.py` | Request handling: blocks in the response, both turns reaching the context, usage reporting, that a failed call does not poison the context, and recovery of requests abandoned by a crashed run |
+| `test_blocks.py` | Text-to-blocks parsing: fences, headings, dividers, callout styles, unclosed fences, inline `**bold**`/`` `code` `` spans |
+| `test_server.py` | Request handling: blocks in the response, both turns reaching the context, usage reporting, that a failed call does not poison the context, recovery of requests abandoned by a crashed run, model/mode selection and fallback |
 | `test_app_features.py` | Server status indicator, rename, delete, retry, client-side request expiry, and answers that arrive while the app is closed |
 | `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge |
 
@@ -267,11 +275,45 @@ cannot: a config key read but never written, an import that only resolves from
 the right directory, a heartbeat never stamped. If it passes, a fresh clone
 works.
 
+## Packaging
+
+Both halves build into standalone Windows executables with PyInstaller —
+either via VS Code (`Terminal → Run Task → PyInstaller: Build App` / `Build
+Server` / `Build All`), or by hand:
+
+```bash
+pip install pywebview pyinstaller
+python -m PyInstaller --name BOBI --onefile --windowed --paths app --paths contract --add-data "<absolute-path>/app/web;web" --distpath dist/app --workpath build/app --specpath build/app app/main.py
+cp app/config.json dist/app/config.json
+
+python -m PyInstaller --name BOBI-SERVER --onefile --console --paths server --paths contract --distpath dist/server --workpath build/server --specpath build/server server/main.py
+cp server/config.json dist/server/config.json
+```
+
+`config.json` is copied in by hand on purpose — it stays a real, editable
+file next to the `.exe` rather than a snapshot frozen into the archive, which
+matters because `app/config.json` persists a generated `client_id` between
+runs. Each build lands in its own folder (`dist/app/`, `dist/server/`)
+because both look for a file literally named `config.json` beside themselves;
+sharing a folder means the second build's config silently overwrites the
+first's.
+
+**Deployment note:** wherever you place the built folder, it needs to sit as
+a **sibling of `queue/` and `history/`** — the same depth `app/`/`server/`
+occupy in this tree — since `config.json`'s paths are relative to it.
+
+See `.github/skills/packaging/SKILL.md` for the gotchas that made each of
+those flags necessary (a bare `--add-data` doesn't survive a custom
+`--specpath`, PyInstaller doesn't add the entry script's own directory to its
+import search path, frozen path resolution needs two different answers for
+"where am I" depending on whether it's `config.json` or a bundled asset being
+looked up, and more).
+
 ## Project structure
 
 ```
 app/                  PyWebview chat app
-  main.py             Entry point (config + window)
+  main.py             Entry point (config + window), fatal-error logging
   api.py              js_api bridge: sessions, send/poll, status, retry
   config.json         App config (dirs, client_id, request timeout)
   web/                Chat UI -- index.html, style.css, app.js
@@ -281,18 +323,20 @@ server/               Queue watcher
   main.py             Entry point, poll loop, heartbeat, request handling
   context_store.py    Context window 2: the LLM conversation context
   llm_client.py       HTTP client for the LLM (ADAPTER methods to fill in)
-  blocks.py           Raw reply text -> typed UI blocks
-  config.json         Server config (dirs, prompt, token budget, llm block)
+  blocks.py           Raw reply text -> typed UI blocks (+ inline spans)
+  config.json         Server config (dirs, prompt, modes, token budget, llm block)
   context/            Per-session LLM context (server-owned)
 queue/                Folder-based message queue
   requests/           App drops request JSON here
   processing/         Server claims requests here while working
   responses/          Server drops response JSON here
-  server.status.json  Server heartbeat, for the online indicator
+  server.status.json  Server heartbeat -- also carries the model/mode lists
+dist/                 PyInstaller build output (gitignored; see "Packaging")
 history/              Session history (one JSON file per session)
-tests/                124 tests
+tests/                141 tests
+.vscode/tasks.json    PyInstaller build tasks for app/ and server/
 .github/skills/       Implementation contracts (message shapes, queue rules,
-                      LLM adapter, block rendering)
+                      LLM adapter, block rendering, packaging)
 ```
 
 `server/main.py` accepts a config path as its first argument, so a second server
@@ -306,4 +350,9 @@ python server/main.py /path/to/other-config.json
 
 `history/`, `server/context/`, `queue/**/*.json` and `queue/server.status.json`
 are runtime state, not source. They are safe to delete — doing so clears the
-conversations — and should not be committed.
+conversations — and should not be committed (see `.gitignore`).
+
+`app.log` and `server.log` (written next to `config.json` — see `_fatal()` in
+either `main.py`) are the same: local diagnostic output, safe to delete, not
+committed. `dist/` and `build/` are PyInstaller output — see "Packaging"
+above — regenerated on demand and also not committed.

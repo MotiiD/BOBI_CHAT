@@ -32,13 +32,15 @@ Work through this in order. Do not skip step 5.
 
 ### 1. Fill in `server/config.json`
 
-Only the `llm` block changes. Nothing else in the file is yours to edit.
+Only the `llm` block and, if you want a model/mode picker, the top-level
+`modes` array change. Nothing else in the file is yours to edit.
 
 ```jsonc
 "llm": {
   "enabled": true,                 // false keeps the stub, useful while working
   "endpoint": "http://llm.internal.example:8000/v1/chat/completions",
-  "model": "the-model-name",
+  "model": "the-model-name",       // the default; used when the app sends no model
+  "models": ["the-model-name", "a-second-model"],  // optional; powers the app's picker
   "api_key": "",                   // leave EMPTY -- see below
   "api_key_env": "LLM_API_KEY",    // the key is read from this env var
   "temperature": 0.7,
@@ -55,11 +57,21 @@ Only the `llm` block changes. Nothing else in the file is yours to edit.
 `endpoint` is the **full URL including the path**, not a base URL. The client
 does not append `/v1/chat/completions` for you.
 
+`models` is optional. Omit it and the client always uses `model`, exactly as
+before the picker existed. List it and `load_config()` normalises it so
+`model` is always included even if you forgot to list it there too
+(`server/main.py`, the `models` block right after `llm.setdefault(...)`) --
+the picker always has at least one valid choice. The app never invents a
+model name of its own; it only offers what this list advertises (see
+"Model and mode picker" below), and `resolve_model()` drops anything the
+request sends that isn't in this list rather than forwarding it and getting
+a 404 back from the provider.
+
 **Never commit a key.** Leave `api_key` empty and set the environment variable
 named by `api_key_env`; `make_client()` reads it at startup. A key in
 `config.json` is a key in the repository.
 
-### 2. Edit `build_payload(messages)`
+### 2. Edit `build_payload(messages, model=None)`
 
 `messages` arrives as exactly this, always, with the system prompt first:
 
@@ -70,6 +82,12 @@ named by `api_key_env`; `make_client()` reads it at startup. A key in
 Return the dict to be POSTed as JSON. Common shapes are in "Worked examples"
 below. Reshape `messages` here if your API wants something else -- this is the
 right and only place for it.
+
+`model` is the per-request override from the picker (see below); the default
+implementation does `"model": model or self.model`. If your API names the
+field differently, keep that fallback pattern -- `model` is `None` on the
+vast majority of calls (a client that never touches the picker) and the
+configured default must still apply.
 
 ### 3. Edit `extract_text(payload)`
 
@@ -122,6 +140,48 @@ The status dot in the sidebar must read **online** and the LLM label must say
 
 ---
 
+## Model and mode picker
+
+Two independent per-request choices the app can offer, both sourced from
+`server/config.json` and both resolved server-side -- the app only ever sends
+a *name*, never a value it invented.
+
+**Models** come from `llm.models` (above). **Modes** pair a name with a
+system prompt, in a top-level `modes` array (sibling of `llm`, not inside
+it):
+
+```jsonc
+"modes": [
+  {"name": "Default", "system_prompt": "Be concise."},
+  {"name": "Code", "system_prompt": "You are a programming assistant. ..."}
+]
+```
+
+No `modes` array means one mode gets built from `system_prompt`
+(`_normalise_modes()` in `server/main.py`), so a config with no modes behaves
+exactly as it did before modes existed.
+
+**Why the prompt text never leaves the server:** the request carries
+`{"model": "...", "mode": "..."}` -- names only (`.github/skills/
+message-contract/SKILL.md`). If the app sent the prompt text itself, it could
+inject anything into context window 2. `resolve_mode()` looks the name up in
+`config["modes"]` and falls back to the first entry for an unknown name
+(a stale app build asking for a since-renamed mode must still get a working
+prompt, not an empty system message).
+
+**The mode is sticky, not per-call:** `handle_request()` writes the resolved
+prompt onto `context["system_prompt"]` before `store.append()`, because the
+system prompt is part of context window 2 -- switching mode mid-session has
+to change what every later turn in that session sees, not just answer the
+one turn differently and forget.
+
+**Publishing the lists:** both ride the heartbeat (`write_heartbeat()`),
+not a second file -- the app already polls `queue/server.status.json`, and a
+list the server publishes there can never drift from the config it validates
+incoming requests against a moment later.
+
+---
+
 ## Invariants
 
 These are load-bearing. Breaking one produces a bug that shows up much later
@@ -136,6 +196,8 @@ and far from its cause.
 | The API key never reaches a log or the UI | `_redact()` handles the response path; do not print `self.api_key` |
 | The client stays stateless | Context window 2 is owned by `ContextStore`. A client that remembers turns means two things decide what the model sees |
 | `make_client()` returns `None`, never raises, when unconfigured | A fresh clone must still run end-to-end against the stub |
+| `resolve_model()`/`resolve_mode()` never forward an unrecognised name | An unknown model is a 404 the user can't act on; an unknown mode must still get a working system prompt |
+| A mode's `system_prompt` never crosses the queue, only its `name` does | The app must not be able to inject arbitrary text into context window 2 |
 
 ---
 

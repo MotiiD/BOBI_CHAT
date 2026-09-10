@@ -108,8 +108,11 @@ the filesystem that behaves differently on every platform and over network
 shares. Polling a directory twice a second is free at this scale and behaves
 identically everywhere.
 
-- **App:** polls `queue/responses/` every 500 ms (`POLL_MS` in `app/web/app.js`).
-- **Server:** polls `queue/requests/` every 500 ms (`POLL_INTERVAL`).
+- **App:** polls `queue/responses/` every 100 ms (`POLL_MS` in `app/web/app.js`).
+- **Server:** polls `queue/requests/` every 100 ms (`POLL_INTERVAL` in
+  `server/main.py`). Both were 500 ms originally; lowered once it was clear a
+  plain `os.listdir()` at this scale is nowhere near the cost that mattered --
+  the LLM call itself dominates every turn's latency by orders of magnitude.
 - `list_json` returns only `.json` files, so `.tmp`, `.gitkeep` and anything
   else in the folder are ignored for free.
 

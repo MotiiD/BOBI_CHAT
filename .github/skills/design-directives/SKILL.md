@@ -34,6 +34,7 @@ Plain paragraph.
 |---|---|---|---|
 | `content` | string | (required) | The text to display |
 | `bold` | bool | `false` | Render the whole paragraph bold |
+| `spans` | array | (none) | Inline styling; see [Inline spans](#inline-spans) below |
 
 Renders as `<p>`, or `<p class="strong">` when `bold`. Newlines inside the
 paragraph are preserved by CSS (`white-space: pre-wrap`), not by `<br>` tags.
@@ -45,6 +46,7 @@ Section heading.
 |---|---|---|---|
 | `content` | string | (required) | Heading text |
 | `level` | int 1-3 | `2` | Maps to `h2`/`h3`/`h4` |
+| `spans` | array | (none) | Inline styling; see [Inline spans](#inline-spans) below |
 
 Level 1 renders as `<h2>`. The page already owns `<h1>`; a reply is not the
 top-level heading of the document.
@@ -56,6 +58,7 @@ Callout.
 |---|---|---|---|
 | `content` | string | (required) | The text inside the box |
 | `style` | string | `"info"` | `info` / `success` / `warning` / `error` |
+| `spans` | array | (none) | Inline styling; see [Inline spans](#inline-spans) below |
 
 Renders as `<div class="box box-{style}">`. An unknown style falls back to
 `info` rather than producing an unstyled box.
@@ -97,14 +100,43 @@ Callout styles come from the first word of a quote: `note`/`info` → `info`,
 
 Deliberate omissions:
 
-- **Inline markdown is not parsed.** `**bold**` inside a sentence stays as
-  typed. Parsing it means either producing HTML (the thing this design exists
-  to avoid) or inventing a rich-text span format, and neither is worth it for
-  emphasis. A paragraph that is entirely bold does get `bold: true`.
 - **Lists are not a block type.** They survive as text with their bullets
   intact, which reads correctly with `pre-wrap`.
 - **An unclosed code fence runs to the end of the reply.** A truncated answer
   ending mid-fence should still show its code as code.
+- **Italic is not a span.** A single `*` or `_` appears too often in ordinary
+  prose, paths and identifiers to promote to markup safely -- only `**bold**`
+  and `` `code` `` are recognised.
+
+---
+
+## Inline spans
+
+`text`, `heading` and `box` may carry a `spans` array alongside `content` --
+inline styling as **data**, never markup. This is the one place the front end
+is allowed to render something other than a flat string, and it stays safe
+for the same reason blocks are: a span is `{"text": "...", "bold": true}` (or
+`"code": true`), and the UI maps it straight to an element with `textContent`
+set. There is no HTML anywhere in the pipeline for a stray `<script>` or
+angle bracket to become live in.
+
+```jsonc
+{"type": "text",
+ "content": "run now please",              // always the PLAIN text
+ "spans": [{"text": "run "},
+           {"text": "now", "bold": true},
+           {"text": " please"}]}
+```
+
+`content` stays the plain-text version of the same line regardless of
+styling, so copy, search, and the sidebar preview (`plain_text()` in
+`app/api.py`) are unaffected. A block with no styling has no `spans` key at
+all -- this is additive, not a replacement for the plain shape.
+
+Produced by `split_inline()` in `server/blocks.py`, rendered by `fillStyled()`
+in `app/web/app.js`. A paragraph that is *entirely* bold still collapses to
+`{"type": "text", "content": "...", "bold": true}` with no `spans` -- that
+shorthand predates spans and nothing depends on switching it over.
 
 Asking the model to emit block JSON directly was considered and rejected: it
 puts the UI contract inside the prompt, where a model that ignores the format

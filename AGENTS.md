@@ -24,8 +24,9 @@ never accidentally edit code.
 
 - **message-contract** — JSON shapes for requests/responses
 - **folder-queue** — atomic write, claim-by-move, cleanup rules
-- **llm-api** — LLM endpoint, timeout, retry, error handling
-- **design-directives** — how response blocks map to UI formatting
+- **llm-api** — LLM endpoint, timeout, retry, error handling, model/mode picker
+- **design-directives** — how response blocks map to UI formatting, inline spans
+- **packaging** — building the PyInstaller executables for `app/` and `server/`
 
 ## Source of truth
 
