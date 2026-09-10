@@ -1,0 +1,13 @@
+# BOBI-BOT dependencies.
+#
+# The server half needs NOTHING from this file -- it is standard library only
+# (http.client, ssl, socket, json, os, time, uuid, datetime). You can run
+# server/main.py on a bare Python install.
+#
+# The app half needs exactly one package. pip pulls in pythonnet, clr_loader,
+# cffi, pycparser, proxy_tools, bottle and typing_extensions with it; those are
+# pywebview's own dependencies, not choices made by this project.
+#
+#     python -m pip install -r requirements.txt
+#
+pywebview>=5.0

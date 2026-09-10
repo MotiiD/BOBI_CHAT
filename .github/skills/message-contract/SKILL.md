@@ -1,0 +1,197 @@
+# Skill: Message Contract
+
+## When to load
+Every task that reads, writes, validates, or references a request or response
+message.
+
+## Source of truth
+
+There is no `messages.py`. The contract is enforced by the two places that
+write it, and by the tests:
+
+| Concern | Code |
+|---|---|
+| Atomic write / claim / read | `contract/queue_io.py` |
+| Request producer | `app/api.py`, `Api.send_prompt()` |
+| Response producer | `server/main.py`, `build_response()` |
+| Response consumer | `app/api.py`, `Api.poll_response()` |
+| Round-trip proof | `tests/test_end_to_end.py` |
+
+This skill documents the *intent*. If it ever disagrees with the code, the code
+wins and this document is the thing that is broken.
+
+---
+
+## Request shape
+
+Written by the app into `queue/requests/{request_id}.json`.
+
+```jsonc
+{
+  "request_id": "uuid-v4",       // unique per turn
+  "client_id":  "uuid-v4",       // which app instance asked; echoed back
+  "session_id": "uuid-v4",       // which conversation this turn belongs to
+  "prompt":     "string",        // the user's message -- THIS TURN ONLY
+  "model":      "string",        // optional; "" means the server's default
+  "mode":       "string",        // optional; a mode NAME, never a prompt
+  "created_at": "ISO-8601 UTC"   // "2024-01-01T00:00:00Z"
+}
+```
+
+There is no `history` field and there must never be one. See
+[Session model](#session-model).
+
+`model` and `mode` carry **names the server advertised**, never values the app
+invented. The server validates both against its own config
+(`resolve_model`, `resolve_mode`) and silently falls back when a name is
+unknown — a stale app build must still get a working answer, and an unknown
+model forwarded to the provider would come back as a 404 the user cannot act
+on. `mode` is a name and not a system prompt on purpose: the prompt text lives
+only in the server's config, so the front end can never inject anything into
+context window 2.
+
+## Response shape
+
+Written by the server into `queue/responses/{request_id}.json`.
+
+```jsonc
+{
+  "request_id": "uuid-v4",       // echoes the originating request
+  "client_id":  "uuid-v4",       // echoed; the app rejects anything not its own
+  "session_id": "uuid-v4",       // echoed, so the reply lands in the right chat
+  "status":     "ok | error",    // "error" -> blocks describe the failure
+  "blocks": [                    // ordered display blocks; see design-directives
+    {"type": "text", "content": "..."}
+  ],
+  "usage": {                     // may be {} on a crash response
+    "context_tokens": 1234,      // what the next request will cost
+    "budget_tokens":  8000,      // the configured ceiling
+    "turns":          7,         // user turns still in the LLM context
+    "dropped_turns":  2          // turns evicted into the summary so far
+  },
+  "created_at": "ISO-8601 UTC"
+}
+```
+
+The timestamp field is `created_at` in **both** directions. Not `timestamp`,
+not `ts`.
+
+Block types and their properties are specified in the `design-directives`
+skill. The text field on every block is `content`.
+
+Prose blocks (`text`, `heading`, `box`) may also carry `spans` — inline styling
+as data, never markup:
+
+```jsonc
+{"type": "text",
+ "content": "run now please",              // always the PLAIN text
+ "spans": [{"text": "run "},
+           {"text": "now", "bold": true},  // or "code": true
+           {"text": " please"}]}
+```
+
+`content` stays the plain-text version of the same line, so copy, search and
+the sidebar preview are unaffected by styling, and a block with no styling has
+no `spans` key at all. The UI maps each span to an element and sets
+`textContent` — the server never sends markup, so a stray asterisk or angle
+bracket in model output cannot become live markup.
+
+## File naming
+
+- Request: `queue/requests/{request_id}.json`
+- Claimed: `queue/processing/{request_id}.json` (renamed, not copied)
+- Response: `queue/responses/{request_id}.json`
+
+Filenames are a convenience for humans reading the folder. **Routing never
+reads them.** `client_id` and `request_id` are taken from inside the JSON, so a
+renamed or misnamed file cannot deliver a reply to the wrong window.
+
+## Rules
+
+1. `request_id`, `client_id` and `session_id` are UUID v4 strings.
+2. `created_at` is ISO-8601 UTC, ending in `Z`.
+3. `prompt` is a non-empty string. The app strips whitespace and refuses to
+   send an empty prompt.
+4. `blocks` is a non-empty list whenever `status` is `"ok"`.
+5. When `status` is `"error"`, `blocks` still contains at least one block, in
+   user-facing language — never a stack trace, an endpoint, or a key.
+6. **Every claimed request gets a response.** If handling crashes, the server
+   still writes an error response (`_write_crash_response`). A claimed request
+   with no reply leaves the UI waiting on something that is never coming.
+7. The app never deletes a response addressed to another `client_id`. It is
+   another instance's mail.
+
+## Session model
+
+**The request carries one turn, never history.** Conversation state lives in
+two separate places, owned by different halves:
+
+| Context | Owner | File | Bounded |
+|---|---|---|---|
+| Display transcript | App | `history/<session_id>.json` | No |
+| LLM context | Server | `server/context/<session_id>.json` | Yes — compacted |
+
+The server **rehydrates** the LLM context from its own store keyed by
+`session_id`. Never put conversation history in a request: it would bloat the
+queue, and it would let the front end dictate the model's context window.
+
+## Identity
+
+- `client_id` — per app **install folder**, generated once into `app/config.json`
+- `session_id` — per conversation
+- `request_id` — per turn
+
+## Heartbeat
+
+Not part of the request/response contract, but it travels the same folder and
+the same atomic-write rule. The server stamps `queue/server.status.json` every
+two seconds:
+
+```jsonc
+{"status": "online",
+ "pid": 1234,
+ "llm": "configured | stub",   // whether a real endpoint is wired up
+ "models": ["..."],            // what the model picker may offer
+ "default_model": "string",    // which one it starts on
+ "modes": ["..."],             // work-mode NAMES for the mode picker
+ "updated_at": "ISO-8601 UTC"} // note: updated_at here, not created_at
+```
+
+The picker lists ride on the heartbeat rather than a second file: the app
+already polls this one, and a list the server publishes cannot drift from the
+config it validates incoming requests against. The app mirrors these lists and
+never hard-codes its own, so it can only ever offer choices the server accepts.
+
+The app treats a heartbeat older than 10 seconds as offline: the file existing
+is not evidence that anything is running, because a killed server leaves its
+last heartbeat behind.
+
+## Timeouts
+
+The app gives up on a request after `request_timeout_seconds` (default 180) and
+synthesises an error response locally. That value must stay larger than the
+server's `read_timeout` plus its retries, or the app abandons requests that are
+still legitimately in flight.
+
+## Resolved decisions
+
+- **Compaction** — context window 2 is bounded by a *token* budget, never a
+  message count (`ContextStore.compact`). It reserves room for the reply, pins
+  the system prompt, truncates a single oversized message, evicts oldest-first,
+  and folds what it evicted into a running summary. Two things still swap out
+  when the real LLM lands: `estimate_tokens` (use the provider's tokenizer) and
+  `_absorb_into_summary` (use a real summarization call). Do **not** reintroduce
+  a message-count cap — twenty `hi`s is ~110 tokens and one pasted log is 60k,
+  so the count carries no information about what actually fits.
+- **Streaming** — out of scope. One file in, one file out; a token stream has no
+  representation in this contract.
+
+## Open decisions
+
+- **Max prompt length** — not enforced anywhere yet. The context store truncates
+  an oversized message before it reaches the model, so the failure mode is
+  graceful, but the app will happily queue a 10 MB paste.
+- **Response cleanup for dead clients** — the app deletes every response
+  addressed to *itself*, including ones it is no longer waiting for. Nothing
+  sweeps responses addressed to a `client_id` that no longer exists; only that
+  client may safely delete them, and it is gone.

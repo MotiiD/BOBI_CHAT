@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BOBI</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+
+    <aside id="sidebar">
+      <div class="sidebar-head">
+        <div class="brand">BOBI</div>
+        <button id="new-chat" class="icon-btn" title="New chat (Ctrl+N)">+</button>
+      </div>
+
+      <div class="search-wrap">
+        <input id="search" type="search" placeholder="Search chats"
+               dir="auto" autocomplete="off" spellcheck="false">
+      </div>
+
+      <div id="session-list" class="session-list"></div>
+
+      <div class="sidebar-foot">
+        <span id="status-dot" class="dot dot-unknown"></span>
+        <span id="status-text">connecting…</span>
+      </div>
+    </aside>
+
+    <main id="chat">
+      <header class="topbar">
+        <h1 id="chat-title" dir="auto">New Chat</h1>
+        <div class="topbar-right">
+          <div id="context-meter" class="meter" title="LLM context used">
+            <div class="meter-bar"><span id="meter-fill"></span></div>
+            <span id="meter-label">—</span>
+          </div>
+          <button id="theme-toggle" class="icon-btn" title="Toggle theme">◐</button>
+        </div>
+      </header>
+
+      <div id="messages" class="messages" tabindex="0"></div>
+
+      <div id="scroll-hint" class="scroll-hint hidden">New messages ↓</div>
+
+      <form id="composer" class="composer" autocomplete="off">
+        <div class="composer-box">
+          <!-- dir="auto" lets the browser pick direction from the first strong
+               character, so Hebrew types right-to-left without forcing RTL on
+               English. -->
+          <textarea id="prompt" rows="1" placeholder="Send a message…"
+                    dir="auto" spellcheck="false"></textarea>
+          <div class="composer-controls">
+            <label class="picker">
+              <span class="picker-label">Model</span>
+              <select id="model-select" title="Which model to send this to"></select>
+            </label>
+            <!-- Pushed to the far end of the row by .picker-mode's auto margin. -->
+            <label class="picker picker-mode">
+              <select id="mode-select" title="Which system prompt to answer with"></select>
+            </label>
+          </div>
+        </div>
+        <button id="send" type="submit" title="Send (Enter)">Send</button>
+      </form>
+      <div class="composer-hint">
+        <span>Enter to send · Shift+Enter for a new line</span>
+        <span id="pending-note"></span>
+      </div>
+    </main>
+
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

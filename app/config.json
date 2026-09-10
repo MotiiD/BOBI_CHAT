@@ -1,0 +1,7 @@
+{
+  "requests_dir": "../queue/requests",
+  "responses_dir": "../queue/responses",
+  "history_dir": "../history",
+  "client_id": "b799c3f5-d2cc-420a-99fd-812acb92e14b",
+  "request_timeout_seconds": 180
+}

@@ -1,0 +1,404 @@
+"""The js_api bridge exposed to the web UI.
+
+Owns context window 1: the verbatim display transcript in history/. The server
+owns context window 2 (what actually goes to the LLM); this class never sees
+it. Everything here is called from JavaScript, so every method must return
+JSON-serialisable data and must never raise into the bridge.
+"""
+
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "contract")
+)
+from queue_io import atomic_write_json, list_json, read_json
+
+# A heartbeat older than this means the server is gone, not just busy.
+HEARTBEAT_STALE_AFTER = 10.0
+
+# How long to wait for a response before telling the user it is not coming.
+# Must exceed the server's own read timeout plus its retries, or we would give
+# up on a request that is still legitimately in flight.
+DEFAULT_REQUEST_TIMEOUT = 180.0
+
+
+def plain_text(blocks):
+    """Flatten blocks for searching and for the sidebar preview."""
+    return " ".join(b.get("content", b.get("text", "")) for b in blocks).strip()
+
+
+class Api:
+    def __init__(
+        self,
+        requests_dir,
+        responses_dir,
+        client_id,
+        history_dir,
+        status_path=None,
+        request_timeout=DEFAULT_REQUEST_TIMEOUT,
+        log=None,
+    ):
+        self.requests_dir = requests_dir
+        self.responses_dir = responses_dir
+        self.client_id = client_id
+        self.history_dir = history_dir
+        self.status_path = status_path or os.path.join(
+            os.path.dirname(requests_dir), "server.status.json"
+        )
+        self.request_timeout = request_timeout
+        self._log = log or (lambda message: None)
+
+        # request_id -> the monotonic time we sent it, so we can time out.
+        self._pending = {}
+        self._current_session_id = None
+        self._sessions = {}
+        os.makedirs(history_dir, exist_ok=True)
+        self._load_all_sessions()
+
+    # -- Persistence --
+
+    def _load_all_sessions(self):
+        for fname in list_json(self.history_dir):
+            data = read_json(os.path.join(self.history_dir, fname))
+            if data and data.get("client_id") == self.client_id:
+                self._sessions[data["session_id"]] = data
+
+    def _save_session(self, session_id):
+        data = self._sessions.get(session_id)
+        if not data:
+            return
+        try:
+            atomic_write_json(os.path.join(self.history_dir, f"{session_id}.json"), data)
+        except OSError as exc:
+            self._log(f"Could not write history for session {session_id[:8]}: {exc}")
+
+    def _now(self):
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # -- Sessions --
+
+    def _summarise(self, session):
+        messages = session["messages"]
+        last = messages[-1] if messages else None
+        preview = ""
+        if last:
+            preview = last.get("text") or plain_text(last.get("blocks", []))
+        return {
+            "session_id": session["session_id"],
+            "title": session.get("title", "New Chat"),
+            "created_at": session["created_at"],
+            "updated_at": session.get("updated_at", session["created_at"]),
+            "message_count": len(messages),
+            "preview": preview[:90],
+        }
+
+    def get_sessions(self):
+        result = [self._summarise(s) for s in self._sessions.values()]
+        result.sort(key=lambda s: s["updated_at"], reverse=True)
+        return result
+
+    def new_session(self):
+        session_id = str(uuid.uuid4())
+        now = self._now()
+        self._sessions[session_id] = {
+            "session_id": session_id,
+            "client_id": self.client_id,
+            "created_at": now,
+            "updated_at": now,
+            "title": "New Chat",
+            "messages": [],
+        }
+        self._current_session_id = session_id
+        self._save_session(session_id)
+        return {"session_id": session_id, "title": "New Chat"}
+
+    def load_session(self, session_id):
+        session = self._sessions.get(session_id)
+        if not session:
+            return None
+        self._current_session_id = session_id
+        return {
+            "session_id": session["session_id"],
+            "title": session.get("title", "New Chat"),
+            "messages": session["messages"],
+        }
+
+    def rename_session(self, session_id, title):
+        session = self._sessions.get(session_id)
+        if not session:
+            return None
+        title = (title or "").strip()[:80]
+        session["title"] = title or "New Chat"
+        self._save_session(session_id)
+        return {"session_id": session_id, "title": session["title"]}
+
+    def delete_session(self, session_id):
+        if session_id not in self._sessions:
+            return {"deleted": False}
+        del self._sessions[session_id]
+        try:
+            os.remove(os.path.join(self.history_dir, f"{session_id}.json"))
+        except OSError:
+            pass
+        if self._current_session_id == session_id:
+            self._current_session_id = None
+        return {"deleted": True}
+
+    # -- Server status --
+
+    def get_status(self):
+        """Whether the server is running, from the heartbeat it stamps.
+
+        Without this the app looks identical whether the server is down or the
+        model is just slow -- the user waits forever with no way to tell.
+        """
+        data = read_json(self.status_path)
+        if not data:
+            return {
+                "online": False,
+                "llm": "unknown",
+                "pending": len(self._pending),
+                "models": [],
+                "default_model": "",
+                "modes": [],
+            }
+
+        try:
+            stamped = datetime.strptime(
+                data.get("updated_at", ""), "%Y-%m-%dT%H:%M:%SZ"
+            ).replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - stamped).total_seconds()
+        except ValueError:
+            age = float("inf")
+
+        return {
+            "online": age <= HEARTBEAT_STALE_AFTER,
+            "llm": data.get("llm", "unknown"),
+            "pending": len(self._pending),
+            # The model and mode lists live in the server's config; the app
+            # only mirrors what the heartbeat advertises, so the pickers can
+            # never offer something the server would reject.
+            "models": data.get("models") or [],
+            "default_model": data.get("default_model", ""),
+            "modes": data.get("modes") or [],
+        }
+
+    # -- Queue --
+
+    def send_prompt(self, text, model=None, mode=None):
+        text = (text or "").strip()
+        if not text:
+            return None
+        if self._current_session_id not in self._sessions:
+            self.new_session()
+
+        session_id = self._current_session_id
+        request_id = str(uuid.uuid4())
+        now = self._now()
+
+        try:
+            atomic_write_json(
+                os.path.join(self.requests_dir, f"{request_id}.json"),
+                {
+                    "request_id": request_id,
+                    "client_id": self.client_id,
+                    "session_id": session_id,
+                    "prompt": text,
+                    # Names, not prompts: the server owns the mode's text and
+                    # validates the name, so the app can never inject a system
+                    # prompt of its own into context window 2.
+                    "model": (model or "").strip(),
+                    "mode": (mode or "").strip(),
+                    "created_at": now,
+                },
+            )
+        except OSError as exc:
+            # requests_dir vanished mid-session (network share dropped,
+            # permissions changed, disk full) -- must never raise into the
+            # JS bridge, or the UI is left stuck on "waiting for a reply".
+            self._log(f"Could not write request {request_id[:8]} to queue: {exc}")
+            return None
+        self._pending[request_id] = time.monotonic()
+
+        session = self._sessions[session_id]
+        session["messages"].append(
+            {
+                "role": "user",
+                "text": text,
+                "request_id": request_id,
+                "timestamp": now,
+                # Kept on the turn so Retry resends under the same model and
+                # mode the user originally chose, not whatever the pickers
+                # happen to show now.
+                "model": (model or "").strip(),
+                "mode": (mode or "").strip(),
+            }
+        )
+        session["updated_at"] = now
+        if sum(1 for m in session["messages"] if m["role"] == "user") == 1:
+            session["title"] = text[:50] + ("..." if len(text) > 50 else "")
+        self._save_session(session_id)
+
+        return {
+            "request_id": request_id,
+            "session_id": session_id,
+            "title": session["title"],
+        }
+
+    def retry(self, request_id):
+        """Resend the prompt behind a failed turn.
+
+        The failed exchange is dropped from the transcript first, so a retry
+        reads as one clean question and answer rather than a wall of errors.
+        """
+        session = self._sessions.get(self._current_session_id)
+        if not session:
+            return None
+
+        original = next(
+            (
+                m
+                for m in session["messages"]
+                if m["role"] == "user" and m.get("request_id") == request_id
+            ),
+            None,
+        )
+        if original is None:
+            return None
+
+        prompt = original["text"]
+        model = original.get("model", "")
+        mode = original.get("mode", "")
+
+        session["messages"] = [
+            m for m in session["messages"] if m.get("request_id") != request_id
+        ]
+        self._save_session(session["session_id"])
+        return self.send_prompt(prompt, model, mode)
+
+    def _record_reply(self, response):
+        session = self._sessions.get(response.get("session_id"))
+        if not session:
+            return
+        session["messages"].append(
+            {
+                "role": "bot",
+                "blocks": response.get("blocks", []),
+                "status": response.get("status", "ok"),
+                "usage": response.get("usage", {}),
+                "request_id": response.get("request_id", ""),
+                "timestamp": response.get("created_at", self._now()),
+            }
+        )
+        session["updated_at"] = self._now()
+        self._save_session(session["session_id"])
+
+    def poll_response(self):
+        """Collect replies addressed to us, plus any request that has timed out.
+
+        Routing is decided by the client_id and request_id INSIDE the JSON.
+        Files belonging to another app instance are left untouched on disk --
+        deleting them would silently break the other instance.
+        """
+        results = []
+
+        for fname in list_json(self.responses_dir):
+            path = os.path.join(self.responses_dir, fname)
+            response = read_json(path)
+            if not response:
+                continue
+            if response.get("client_id") != self.client_id:
+                continue
+
+            request_id = response.get("request_id")
+            if request_id not in self._pending:
+                # Ours, but we are not waiting for it. Either it answers a turn
+                # we already gave up on or retried, or it arrived while the app
+                # was closed. Either way we are the only one who would ever
+                # read it, so it does not get left on disk to accumulate.
+                if not self._is_unanswered(request_id):
+                    self._discard(path)
+                    continue
+
+            self._record_reply(response)
+            results.append(response)
+            self._pending.pop(request_id, None)
+            self._discard(path)
+
+        results.extend(self._expire_stale())
+        return results
+
+    def _expire_stale(self):
+        """Give up on requests nothing is ever going to answer.
+
+        Without this the UI spins forever if the server was never started or
+        died mid-request -- the most likely failure on a fresh install.
+        """
+        now = time.monotonic()
+        expired = [
+            request_id
+            for request_id, sent_at in self._pending.items()
+            if now - sent_at > self.request_timeout
+        ]
+
+        results = []
+        for request_id in expired:
+            self._pending.pop(request_id, None)
+            session_id = self._session_for_request(request_id)
+            response = {
+                "request_id": request_id,
+                "client_id": self.client_id,
+                "session_id": session_id,
+                "status": "error",
+                "blocks": [
+                    {
+                        "type": "box",
+                        "content": "No answer came back. Check that the server is running.",
+                        "style": "error",
+                    }
+                ],
+                "usage": {},
+                "created_at": self._now(),
+            }
+            if session_id:
+                self._record_reply(response)
+            results.append(response)
+        return results
+
+    def _discard(self, path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def _is_unanswered(self, request_id):
+        """True if some turn asked this and never got a reply.
+
+        Covers the case where the app was closed while the server was still
+        thinking: on the next launch the answer is still sitting in the queue,
+        and the transcript shows a question with nothing under it.
+        """
+        for session in self._sessions.values():
+            asked = any(
+                m["role"] == "user" and m.get("request_id") == request_id
+                for m in session["messages"]
+            )
+            if not asked:
+                continue
+            answered = any(
+                m["role"] == "bot" and m.get("request_id") == request_id
+                for m in session["messages"]
+            )
+            return not answered
+        return False
+
+    def _session_for_request(self, request_id):
+        for session in self._sessions.values():
+            for message in session["messages"]:
+                if message.get("request_id") == request_id:
+                    return session["session_id"]
+        return None

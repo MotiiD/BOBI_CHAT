@@ -1,0 +1,309 @@
+# BOBI-BOT
+
+A two-part desktop system: a web-based chatbot app and an LLM server, connected
+by a folder-based message queue. Two processes, no web framework, no database,
+no message broker — the queue is a folder and the protocol is JSON files.
+
+The LLM client is written and tested but not pointed at anything yet, so out of
+the box the server answers with a stub. See
+[Connecting a real LLM](#connecting-a-real-llm).
+
+**Continuing this project?** [`HANDOFF.md`](HANDOFF.md) is the remaining work,
+in order, with the definition of done for each task.
+
+## Quick start
+
+### 1. Install PyWebview
+
+```
+pip install pywebview
+```
+
+That is the only dependency. Everything else is the standard library.
+
+### 2. Start the server
+
+```
+python server/main.py
+```
+
+It watches `queue/requests/`, writes to `queue/responses/`, and prints on
+startup whether it is talking to a real model or answering with the stub.
+
+### 3. Launch the app (second terminal)
+
+```
+python app/main.py
+```
+
+On first launch a `client_id` is generated and saved into `app/config.json`, so
+responses are routed to the right window and sessions stay separate per client.
+
+## Features
+
+**Chat**
+- Typed response blocks: paragraphs, headings, callouts, code blocks with a
+  copy button and language label, dividers.
+- A thinking indicator with a live elapsed-time counter, so a slow model looks
+  slow rather than broken.
+- Failed turns render as an error box with a **Retry** button that resends the
+  same prompt and removes the dead end from the transcript.
+- Copy any reply as plain text.
+- Timestamps on every turn.
+
+**Sessions**
+- Sidebar of all conversations, most recently updated first, with a preview of
+  the last message.
+- Search across titles and message text.
+- Rename (double-click or the row menu) and delete.
+- Auto-titled from your first message; a title you choose is never overwritten.
+- Full history persists in `history/` and survives restarts.
+
+**Knowing what is going on**
+- A status dot showing whether the server is running, and whether it is using a
+  real model or the stub — the two failure modes look identical otherwise.
+- A context meter in the top bar showing how much of the token budget the
+  conversation is using, turning amber then red as it fills.
+- Requests that nothing answers time out client-side instead of spinning
+  forever.
+
+**Interface**
+- Dark and light themes, remembered between launches.
+- Auto-growing composer; Enter sends, Shift+Enter adds a line.
+- Ctrl+N for a new chat, Ctrl+K to focus search.
+- Scroll-to-bottom hint that appears only when you have scrolled away, and
+  auto-scroll that does not fight you when you are reading back.
+
+## How it works — two context windows
+
+The system keeps **two separate conversation contexts**, owned by different
+halves. They are not the same object and must not be merged:
+
+| | Context 1: App <-> Server | Context 2: Server <-> LLM |
+|---|---|---|
+| **Owner** | App | Server |
+| **Purpose** | Display transcript the user reads | `messages` array sent to the LLM |
+| **Bounded?** | No — full history, forever | Yes — compacted to fit the token limit |
+| **System prompt?** | No | Yes (user never sees it) |
+| **Stored in** | `history/<session_id>.json` | `server/context/<session_id>.json` |
+
+The request on the wire stays tiny — just `session_id` + `prompt`. The server
+**rehydrates** context 2 from its own store, keyed by `session_id`. The app never
+sends conversation history across the queue.
+
+```
+App                                    Server
+ |                                      |
+ |-- send_prompt() -------------------> queue/requests/<id>.json
+ |   {request_id, client_id,            |   (small: no history)
+ |    session_id, prompt}               |
+ |                                      |-- claim -> queue/processing/
+ |                                      |-- load context/<session_id>.json  <-- window 2
+ |                                      |-- append user turn, compact
+ |                                      |-- call LLM(system + messages)
+ |                                      |-- parse reply into typed blocks
+ |                                      |-- append reply, save context
+ |                                      \-- write -> queue/responses/<id>.json
+ |                                            (copies back client_id + session_id)
+ \-- poll_response() <-----------------/
+ |-- match on client_id + request_id
+ |-- render blocks in the chat UI
+ \-- append to history/<session_id>.json  <-- window 1
+```
+
+**Why split them?** Window 1 must stay complete so the sidebar can replay any
+conversation verbatim. Window 2 must stay *small* so it fits the model's context
+limit.
+
+A failed LLM call keeps the user turn and discards the assistant turn. Storing
+the error text as the model's reply would feed it back on every later turn as
+though the model had actually said it.
+
+### Compaction budgets tokens, not messages
+
+The unit matters. Capping at "the last N messages" fails in both directions:
+
+- Twenty `hi` turns is about 110 tokens. Evicting there throws away 99.9% of a
+  200k window for no reason.
+- Two pasted stack traces is two messages but can be 60k tokens. A message cap
+  never fires, and the API rejects the request.
+
+So `ContextStore.compact` (`server/context_store.py`) budgets tokens:
+
+1. **Reserve output room.** The budget covers the prompt *and* the reply. The
+   reply has not been generated yet, so `reserve_output_tokens` is subtracted up
+   front — otherwise the model runs out of room mid-sentence.
+2. **Pin the system prompt.** It is charged against the budget but never evicted.
+3. **Truncate an oversized single message** rather than evicting the entire
+   conversation around it. A pasted log gets a `...[truncated]` marker.
+4. **Evict oldest-first**, walking newest → oldest and keeping what fits.
+5. **Summarize what was evicted** instead of dropping it silently, so the model
+   still knows the earlier turns happened. `_absorb_into_summary` currently keeps
+   a deterministic topic trail; it is the one method to replace with a real
+   summarization call once the LLM is wired up.
+6. **Never open on an assistant turn** — most chat APIs reject that.
+
+Eviction feeds the summary, which enlarges the system prompt, which shrinks the
+budget again — so compaction repeats until it settles. The summary has its own
+cap (a fraction of the budget) to make that loop converge.
+
+Token counting lives in `estimate_tokens`, deliberately conservative and
+script-aware (Hebrew, Cyrillic and CJK pack fewer characters per token than
+Latin). It is the only place to change when swapping in the provider's real
+tokenizer.
+
+Tune it in `server/config.json`:
+
+```json
+{
+  "system_prompt": "You are a helpful assistant.",
+  "context_budget_tokens": 8000,
+  "reserve_output_tokens": 1024
+}
+```
+
+`context_budget_tokens` should be the model's context limit (or whatever slice
+of it you want to spend); `reserve_output_tokens` should be at least the largest
+reply you expect.
+
+## Connecting a real LLM
+
+`server/llm_client.py` is complete: connection handling, separate connect and
+read timeouts, retry with backoff, `Retry-After`, error classification, and key
+redaction. What it cannot know is your API's request and response *shape*, so
+that is isolated in two methods marked `ADAPTER`:
+
+| Method | What to change it to |
+|---|---|
+| `build_payload(messages)` | The body your API expects |
+| `extract_text(payload)` | How to read the reply out of the response |
+
+Plus `build_headers()` if the auth scheme is not `Authorization: Bearer`.
+
+The defaults already match the OpenAI-style `/v1/chat/completions` shape, which
+vLLM, LM Studio, TGI, LiteLLM and Azure OpenAI all speak — if yours is one of
+those, only the config changes.
+
+Then fill in the `llm` block of `server/config.json`:
+
+```jsonc
+"llm": {
+  "enabled": true,
+  "endpoint": "http://llm.internal.example:8000/v1/chat/completions",
+  "model": "the-model-name",
+  "api_key": "",                 // leave empty
+  "api_key_env": "LLM_API_KEY",  // key is read from this environment variable
+  "temperature": 0.7,
+  "max_tokens": 1024,
+  "connect_timeout": 10,
+  "read_timeout": 120,
+  "max_retries": 3,
+  "backoff_seconds": 1.0,
+  "verify_tls": true,
+  "extra_headers": {}
+}
+```
+
+`endpoint` is the full URL including the path. Leave `api_key` empty and set the
+environment variable instead — a key in `config.json` is a key in the repo.
+
+Until `enabled` is true and `endpoint` is filled in, `make_client()` returns
+`None` and the server answers with the stub. That is deliberate: a fresh clone
+runs end-to-end, and every test except the client's own runs without a model.
+
+The full implementation contract — including worked examples for Ollama,
+Anthropic-style and single-prompt APIs, the retry rules and what not to touch —
+is in [`.github/skills/llm-api/SKILL.md`](.github/skills/llm-api/SKILL.md).
+
+### Retry rules
+
+Retried: connection failures, 429, and 5xx. Not retried: read timeouts (the
+model being slow is not transient, and retrying doubles the user's wait), 4xx
+other than 429, and auth failures. `Retry-After` is honoured, capped at 30s.
+
+## Identity model
+
+| ID | Scope | Lifetime | Generated |
+|---|---|---|---|
+| `client_id` | One app **install folder** | Persistent | `uuid4()` on first run, saved into `app/config.json` |
+| `session_id` | One conversation | Persistent | `uuid4()` on new chat |
+| `request_id` | One turn | Seconds | `uuid4()` per prompt |
+
+`client_id` is **per install folder — not per PC and not per session.** Copying
+the `app/` folder clones the id; two windows launched from the same folder share
+both the id and `history/`, so they will compete over the same session files. For
+a per-PC identity, derive it from the machine or store the config in `%APPDATA%`.
+
+**Safety:** every JSON write goes to a `.tmp` file first, then is atomically
+renamed, so no half-written file is ever read. Routing is decided by the
+`client_id` and `request_id` *inside* the JSON, never by the filename, and the
+app skips any response that is not its own — leaving it on disk rather than
+deleting another instance's mail.
+
+Model output reaches the DOM through `textContent`, never `innerHTML`, and the
+front end never parses markdown — the server sends typed blocks and the UI only
+maps them to elements.
+
+## Run the tests
+
+```
+python -m unittest discover -s tests -v
+```
+
+124 tests, standard library only, no network access required.
+
+| File | Covers |
+|---|---|
+| `test_routing.py` | Response routing, foreign `client_id` rejection, session auto-creation, history persistence, multi-session isolation |
+| `test_context.py` | Token estimation, the token budget (including the regression test that twenty short turns are *not* evicted), output reservation, oversized-message truncation, summarization-on-eviction, UTF-8 round-tripping, and an end-to-end proof that the two windows diverge |
+| `test_llm_client.py` | The HTTP client against a real local server: happy path, retry and backoff, `Retry-After`, timeouts that must not retry, malformed bodies, and that the API key never appears in an error |
+| `test_blocks.py` | Text-to-blocks parsing: fences, headings, dividers, callout styles, unclosed fences |
+| `test_server.py` | Request handling: blocks in the response, both turns reaching the context, usage reporting, that a failed call does not poison the context, and recovery of requests abandoned by a crashed run |
+| `test_app_features.py` | Server status indicator, rename, delete, retry, client-side request expiry, and answers that arrive while the app is closed |
+| `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge |
+
+`test_end_to_end.py` is the one that catches what unit tests structurally
+cannot: a config key read but never written, an import that only resolves from
+the right directory, a heartbeat never stamped. If it passes, a fresh clone
+works.
+
+## Project structure
+
+```
+app/                  PyWebview chat app
+  main.py             Entry point (config + window)
+  api.py              js_api bridge: sessions, send/poll, status, retry
+  config.json         App config (dirs, client_id, request timeout)
+  web/                Chat UI -- index.html, style.css, app.js
+contract/             Shared code imported by BOTH halves
+  queue_io.py         Atomic write / claim / read -- the rule that must not drift
+server/               Queue watcher
+  main.py             Entry point, poll loop, heartbeat, request handling
+  context_store.py    Context window 2: the LLM conversation context
+  llm_client.py       HTTP client for the LLM (ADAPTER methods to fill in)
+  blocks.py           Raw reply text -> typed UI blocks
+  config.json         Server config (dirs, prompt, token budget, llm block)
+  context/            Per-session LLM context (server-owned)
+queue/                Folder-based message queue
+  requests/           App drops request JSON here
+  processing/         Server claims requests here while working
+  responses/          Server drops response JSON here
+  server.status.json  Server heartbeat, for the online indicator
+history/              Session history (one JSON file per session)
+tests/                124 tests
+.github/skills/       Implementation contracts (message shapes, queue rules,
+                      LLM adapter, block rendering)
+```
+
+`server/main.py` accepts a config path as its first argument, so a second server
+can run against a different queue:
+
+```
+python server/main.py /path/to/other-config.json
+```
+
+## Runtime data
+
+`history/`, `server/context/`, `queue/**/*.json` and `queue/server.status.json`
+are runtime state, not source. They are safe to delete — doing so clears the
+conversations — and should not be committed.

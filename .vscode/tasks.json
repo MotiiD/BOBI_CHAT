@@ -1,0 +1,38 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "PyInstaller: Build App",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "-c",
+        "mkdir -p dist/app build/app && python -m PyInstaller --name BOBI --onefile --windowed --paths app --paths contract --add-data \"${workspaceFolder}/app/web;web\" --distpath dist/app --workpath build/app --specpath build/app app/main.py && cp app/config.json dist/app/config.json"
+      ],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "PyInstaller: Build Server",
+      "type": "shell",
+      "command": "bash",
+      "args": [
+        "-c",
+        "mkdir -p dist/server build/server && python -m PyInstaller --name BOBI-SERVER --onefile --console --paths server --paths contract --distpath dist/server --workpath build/server --specpath build/server server/main.py && cp server/config.json dist/server/config.json"
+      ],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": "build",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "PyInstaller: Build All",
+      "dependsOn": ["PyInstaller: Build App", "PyInstaller: Build Server"],
+      "dependsOrder": "sequence",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    }
+  ]
+}

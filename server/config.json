@@ -1,0 +1,54 @@
+{
+  "requests_dir": "../queue/requests",
+  "responses_dir": "../queue/responses",
+  "context_dir": "./context",
+
+  "system_prompt": "Be concise. Answer directly with no filler, no hedging, no restating the question, no unnecessary words.",
+  "modes": [
+    {
+      "name": "Default",
+      "system_prompt": "Be concise. Answer directly with no filler, no hedging, no restating the question, no unnecessary words."
+    },
+    {
+      "name": "Code",
+      "system_prompt": "You are a programming assistant. Answer with working code first and a short explanation after. Use fenced code blocks with the language tag. No filler."
+    },
+    {
+      "name": "Explain",
+      "system_prompt": "Explain clearly and step by step, assuming no prior knowledge of the topic. Use short paragraphs and concrete examples."
+    },
+    {
+      "name": "Hebrew",
+      "system_prompt": "ענה תמיד בעברית, בצורה תמציתית וישירה, בלי מילים מיותרות."
+    }
+  ],
+
+  "context_budget_tokens": 8000,
+  "reserve_output_tokens": 1024,
+
+  "llm": {
+    "enabled": true,
+
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "model": "gemini-3.6-flash",
+    "models": [
+      "gemini-3.6-flash",
+      "gemini-3.6-pro",
+      "gemini-2.5-flash"
+    ],
+
+    "api_key": "",
+    "api_key_env": "LLM_API_KEY",
+
+    "temperature": 0.7,
+    "max_tokens": 1024,
+
+    "connect_timeout": 10,
+    "read_timeout": 120,
+    "max_retries": 3,
+    "backoff_seconds": 1.0,
+
+    "verify_tls": true,
+    "extra_headers": {}
+  }
+}

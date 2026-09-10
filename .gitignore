@@ -1,0 +1,29 @@
+# Runtime state -- not source. See README.md "Runtime data". Safe to delete;
+# each half recreates its folder on startup (os.makedirs(..., exist_ok=True)).
+/history/*.json
+/server/context/*.json
+/queue/requests/*.json
+/queue/processing/*.json
+/queue/responses/*.json
+/queue/server.status.json
+
+# Fatal-error logs written next to config.json (see main.py log_line()).
+app.log
+server.log
+
+# PyInstaller build output. Rebuild with the "PyInstaller: Build App/Server"
+# VS Code tasks, or see .github/skills/packaging/SKILL.md.
+/dist/
+/build/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+
+# Claude Code session-local state
+/.claude/scheduled_tasks.lock
+
+# OS
+.DS_Store
+Thumbs.db
