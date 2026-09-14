@@ -6,8 +6,9 @@ it just renders what it is handed. That keeps the rendering rules in one
 language instead of two.
 
 Scope note: this handles BLOCK structure (fences, headings, rules, quotes,
-paragraphs) plus a deliberately small set of INLINE styles (`**bold**` and
-`` `code` ``), emitted as a `spans` array rather than as markup.
+lists, tables, paragraphs) plus a deliberately small set of INLINE styles
+(`**bold**` and `` `code` ``), emitted as a `spans` array rather than as
+markup.
 
 The inline rule matters: the server never sends markup, only data. A span is
 {"text": "...", "bold": true} -- the UI maps that to an element and sets
@@ -22,6 +23,20 @@ FENCE = re.compile(r"^\s*(?:```|~~~)\s*([\w+.-]*)\s*$")
 HEADING = re.compile(r"^(#{1,3})\s+(.*\S)\s*$")
 DIVIDER = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
 QUOTE = re.compile(r"^\s*>\s?(.*)$")
+
+# `-`, `*`, `+` or `1.` / `1)` at line start. The indent decides nesting depth:
+# models indent nested items by two or four spaces, so two spaces per level with
+# a cap of two levels covers what they actually emit.
+LIST_ITEM = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<marker>[-*+]|\d{1,3}[.)])[ \t]+(?P<text>.*\S)\s*$"
+)
+MAX_LIST_LEVEL = 2
+
+# A pipe table is only a table when the line under the header is the
+# `|---|---|` separator; a lone line with a pipe in it is just prose.
+TABLE_SEPARATOR = re.compile(r"^\s*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)+\|?\s*$")
+# Split on pipes the model did not escape, so `\|` can appear inside a cell.
+CELL_SPLIT = re.compile(r"(?<!\\)\|")
 
 # A leading "warning:" style word promotes a quote to a coloured callout.
 CALLOUT_STYLES = {
@@ -150,6 +165,18 @@ def parse(raw):
             blocks.append(block)
             continue
 
+        if _is_table_header(lines, index):
+            flush()
+            index, block = _read_table(lines, index)
+            blocks.append(block)
+            continue
+
+        if LIST_ITEM.match(line):
+            flush()
+            index, block = _read_list(lines, index)
+            blocks.append(block)
+            continue
+
         if not line.strip():
             flush()
             index += 1
@@ -195,6 +222,109 @@ def _read_quote(lines, index):
         style = CALLOUT_STYLES[callout.group(1).lower()]
         content = callout.group(2).strip() or content
     return index, _styled({"type": "box", "style": style}, content)
+
+
+def _read_list(lines, index):
+    """Consume a run of list items into one `list` block.
+
+    Items are collected raw and styled at the end: a wrapped item is folded
+    into the line above it first, so `**bold**` split across two source lines
+    still becomes one span instead of two stray asterisks.
+    """
+    raw_items = []          # [level, raw text]
+    ordered = None
+    end = index             # last position that is definitely part of the list
+    blank = False
+
+    while index < len(lines):
+        line = lines[index]
+        match = LIST_ITEM.match(line)
+
+        if match:
+            numbered = match.group("marker")[-1] in ".)"
+            indent = match.group("indent").expandtabs(2)
+            if ordered is None:
+                ordered = numbered
+            elif numbered != ordered and not indent:
+                # "1." after "-" is a different list, not a stray item in this
+                # one; hand the position back so parse() opens a new block.
+                break
+            raw_items.append([min(len(indent) // 2, MAX_LIST_LEVEL), match.group("text")])
+            index += 1
+            end = index
+            blank = False
+            continue
+
+        # A blank line does not end the list -- models write loose lists with a
+        # gap between items. It ends only if what follows is not another item.
+        if not line.strip():
+            blank = True
+            index += 1
+            continue
+
+        # An indented line that is not itself an item wraps the item above it.
+        if raw_items and not blank and line[:1] in (" ", "\t"):
+            raw_items[-1][1] += " " + line.strip()
+            index += 1
+            end = index
+            continue
+
+        break
+
+    items = [_styled({"level": level}, text) for level, text in raw_items]
+    block = {
+        "type": "list",
+        "ordered": bool(ordered),
+        "items": items,
+        # `content` is what plain_text() reads for search and the sidebar
+        # preview, so every block type has to carry one.
+        "content": " ".join(item["content"] for item in items),
+    }
+    return end, block
+
+
+def _is_table_header(lines, index):
+    return (
+        "|" in lines[index]
+        and index + 1 < len(lines)
+        and TABLE_SEPARATOR.match(lines[index + 1])
+    )
+
+
+def _split_row(line):
+    line = line.strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|"):
+        line = line[:-1]
+    return [cell.strip().replace("\\|", "|") for cell in CELL_SPLIT.split(line)]
+
+
+def _read_table(lines, index):
+    """Consume a pipe table into one `table` block.
+
+    Rows are padded and trimmed to the header's width: a model that drops a
+    cell should still render a rectangular grid rather than a ragged one.
+    """
+    head = [_styled({}, cell) for cell in _split_row(lines[index])]
+    width = len(head)
+    index += 2  # the header row and the `|---|` separator under it
+
+    rows = []
+    while index < len(lines) and lines[index].strip() and "|" in lines[index]:
+        cells = [_styled({}, cell) for cell in _split_row(lines[index])]
+        cells = (cells + [_styled({}, "") for _ in range(width)])[:width]
+        rows.append(cells)
+        index += 1
+
+    every_cell = head + [cell for row in rows for cell in row]
+    block = {
+        "type": "table",
+        "head": head,
+        "rows": rows,
+        "content": " ".join(cell["content"] for cell in every_cell if cell["content"]),
+    }
+    return index, block
 
 
 def _paragraph(content):

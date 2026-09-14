@@ -39,6 +39,51 @@ python app/main.py
 On first launch a `client_id` is generated and saved into `app/config.json`, so
 responses are routed to the right window and sessions stay separate per client.
 
+### Two modes
+
+`mode` in `app/config.json` decides what `app/main.py` starts. They are
+exclusive: one process is either a window or a server, never both.
+
+| | `"mode": "app"` | `"mode": "web"` |
+|---|---|---|
+| What opens | A desktop window on this PC | Nothing — an HTTP server |
+| Who can use it | Whoever is at the machine | Any device that can reach `host:port` |
+| Transport | pywebview's `js_api` bridge | `POST /api/<method>` as JSON |
+| History | One, from `client_id` | One **per profile** |
+| Stops with | Closing the window | Ctrl+C |
+
+```jsonc
+{
+  "mode": "web",
+  "web": { "host": "0.0.0.0", "port": 8765 }   // 0.0.0.0 = every interface
+}
+```
+
+Put a specific address in `host` to bind one interface, or `127.0.0.1` to keep
+it on this machine. The port actually bound is printed on startup, which
+matters if you set `0` and let the OS choose.
+
+**Web mode is unauthenticated by design.** Anyone who can reach the port can
+use it, read the profiles' chats and spend LLM calls. Put it on a network where
+that is what you want. The one check that remains is that `/api/` requires a
+JSON content type, which keeps a random website you happen to be visiting from
+making your own browser POST to it.
+
+### Profiles (web mode only)
+
+The desktop window has one user by definition. A server on the network does
+not, so the first thing a browser sees is a picker: choose an existing profile
+or create one. Each profile is a separate history folder and its own
+`client_id`, which is what keeps two people's chats — and the replies coming
+back through the queue — from mixing. The choice is remembered per browser;
+"Switch" in the sidebar changes it.
+
+```
+history/
+  profiles.json                     the registry
+  <profile-id>/<session-id>.json    that profile's chats
+```
+
 ## Features
 
 **Chat**
@@ -233,14 +278,21 @@ other than 429, and auth failures. `Retry-After` is honoured, capped at 30s.
 
 | ID | Scope | Lifetime | Generated |
 |---|---|---|---|
-| `client_id` | One app **install folder** | Persistent | `uuid4()` on first run, saved into `app/config.json` |
+| `client_id` | One app **install folder** (app mode) or one **profile** (web mode) | Persistent | `uuid4()` on first run into `app/config.json`; in web mode the profile's own id |
+| `profile_id` | One person in web mode | Persistent | `uuid4()` on create, listed in `history/profiles.json` |
 | `session_id` | One conversation | Persistent | `uuid4()` on new chat |
 | `request_id` | One turn | Seconds | `uuid4()` per prompt |
 
-`client_id` is **per install folder — not per PC and not per session.** Copying
-the `app/` folder clones the id; two windows launched from the same folder share
-both the id and `history/`, so they will compete over the same session files. For
-a per-PC identity, derive it from the machine or store the config in `%APPDATA%`.
+In app mode `client_id` is **per install folder — not per PC and not per
+session.** Copying the `app/` folder clones the id; two windows launched from
+the same folder share both the id and `history/`, so they will compete over the
+same session files. For a per-PC identity, derive it from the machine or store
+the config in `%APPDATA%`.
+
+In web mode the profile's id *is* the `client_id` it sends. Nothing in the
+queue protocol had to change for profiles to work: the server already echoes
+`client_id` back on every response, and each `Api` already ignored replies that
+were not its own. A profile is simply another client.
 
 **Safety:** every JSON write goes to a `.tmp` file first, then is atomically
 renamed, so no half-written file is ever read. Routing is decided by the
@@ -267,7 +319,9 @@ python -m unittest discover -s tests -v
 | `test_llm_client.py` | The HTTP client against a real local server: happy path, retry and backoff, `Retry-After`, timeouts that must not retry, malformed bodies, and that the API key never appears in an error |
 | `test_blocks.py` | Text-to-blocks parsing: fences, headings, dividers, callout styles, unclosed fences, inline `**bold**`/`` `code` `` spans |
 | `test_server.py` | Request handling: blocks in the response, both turns reaching the context, usage reporting, that a failed call does not poison the context, recovery of requests abandoned by a crashed run, model/mode selection and fallback |
-| `test_app_features.py` | Server status indicator, rename, delete, retry, client-side request expiry, and answers that arrive while the app is closed |
+| `test_app_features.py` | Server status (including the grace window that keeps one late heartbeat from reading as an outage), rename, delete, retry, client-side request expiry, and answers that arrive while the app is closed |
+| `test_remote_server.py` | Web mode as a server: static files, path-escape refusal, the method allowlist, profile routing and isolation, and that a body of arbitrary bytes is a clean 400 rather than a dropped connection |
+| `test_profiles.py` | The profile registry: creation rules, persistence, a corrupt index, and one `Api` (with its own history and `client_id`) per profile |
 | `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge |
 
 `test_end_to_end.py` is the one that catches what unit tests structurally
@@ -312,10 +366,12 @@ looked up, and more).
 ## Project structure
 
 ```
-app/                  PyWebview chat app
-  main.py             Entry point (config + window), fatal-error logging
-  api.py              js_api bridge: sessions, send/poll, status, retry
-  config.json         App config (dirs, client_id, request timeout)
+app/                  Chat app -- a desktop window or a web server, per `mode`
+  main.py             Entry point (config + mode), fatal-error logging
+  api.py              The methods both transports call: sessions, send/poll, status
+  remote_server.py    Web mode: static files + /api/ over HTTP
+  profiles.py         Web mode: one history and one client_id per person
+  config.json         App config (mode, dirs, client_id, web host/port)
   web/                Chat UI -- index.html, style.css, app.js
 contract/             Shared code imported by BOTH halves
   queue_io.py         Atomic write / claim / read -- the rule that must not drift
@@ -336,7 +392,7 @@ history/              Session history (one JSON file per session)
 tests/                141 tests
 .vscode/tasks.json    PyInstaller build tasks for app/ and server/
 .github/skills/       Implementation contracts (message shapes, queue rules,
-                      LLM adapter, block rendering, packaging)
+                      LLM adapter, block rendering, packaging, planning)
 ```
 
 `server/main.py` accepts a config path as its first argument, so a second server

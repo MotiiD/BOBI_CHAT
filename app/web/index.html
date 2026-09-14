@@ -22,6 +22,12 @@
 
       <div id="session-list" class="session-list"></div>
 
+      <!-- Hidden in the desktop window, which has exactly one user. -->
+      <div id="profile-row" class="profile-row hidden">
+        <span id="profile-name" class="profile-current" dir="auto">profile</span>
+        <button id="profile-switch" class="link-btn" type="button">Switch</button>
+      </div>
+
       <div class="sidebar-foot">
         <span id="status-dot" class="dot dot-unknown"></span>
         <span id="status-text">connecting…</span>
@@ -71,6 +77,24 @@
     </main>
 
   </div>
+
+  <!-- Web mode's front door: which history this browser is opening. Shown
+       until a profile is chosen, so nothing behind it can be read or sent. -->
+  <div id="profile-modal" class="modal hidden">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+      <h2 id="profile-title">Who's this?</h2>
+      <p class="modal-sub">Each profile keeps its own chats.</p>
+
+      <div id="profile-list" class="profile-list"></div>
+
+      <div class="profile-new-row">
+        <input id="profile-new" type="text" placeholder="New profile name"
+               dir="auto" autocomplete="off" spellcheck="false" maxlength="40">
+        <button id="profile-create" type="button">Create</button>
+      </div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
 </body>
 </html>

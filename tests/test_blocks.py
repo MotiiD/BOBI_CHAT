@@ -109,6 +109,102 @@ class TestParse(unittest.TestCase):
         )
 
 
+class TestLists(unittest.TestCase):
+    def test_bullets_become_one_list_block(self):
+        parsed = blocks.parse("- one\n- two\n- three")
+        self.assertEqual(types(parsed), ["list"])
+        self.assertFalse(parsed[0]["ordered"])
+        self.assertEqual([i["content"] for i in parsed[0]["items"]], ["one", "two", "three"])
+
+    def test_numbers_become_an_ordered_list(self):
+        for source in ("1. one\n2. two", "1) one\n2) two"):
+            parsed = blocks.parse(source)
+            self.assertTrue(parsed[0]["ordered"], source)
+            self.assertEqual(len(parsed[0]["items"]), 2)
+
+    def test_indent_becomes_a_level(self):
+        parsed = blocks.parse("- top\n  - nested\n    - deeper")
+        self.assertEqual([i["level"] for i in parsed[0]["items"]], [0, 1, 2])
+
+    def test_level_is_capped(self):
+        parsed = blocks.parse("- top\n" + " " * 12 + "- very deep")
+        self.assertEqual(parsed[0]["items"][1]["level"], blocks.MAX_LIST_LEVEL)
+
+    def test_blank_line_between_items_keeps_one_list(self):
+        # Models write loose lists; splitting on the gap would double the
+        # bullets' spacing and restart the numbering.
+        parsed = blocks.parse("1. one\n\n2. two\n\nafter")
+        self.assertEqual(types(parsed), ["list", "text"])
+        self.assertEqual(len(parsed[0]["items"]), 2)
+
+    def test_switching_marker_starts_a_new_list(self):
+        parsed = blocks.parse("- a\n- b\n1. c")
+        self.assertEqual(types(parsed), ["list", "list"])
+        self.assertEqual([b["ordered"] for b in parsed], [False, True])
+
+    def test_wrapped_item_folds_into_the_one_above(self):
+        parsed = blocks.parse("- a line that is **too**\n  long to fit")
+        self.assertEqual(len(parsed[0]["items"]), 1)
+        self.assertEqual(parsed[0]["items"][0]["content"], "a line that is too long to fit")
+        self.assertIn({"text": "too", "bold": True}, parsed[0]["items"][0]["spans"])
+
+    def test_items_carry_inline_spans(self):
+        parsed = blocks.parse("- run `ls` first")
+        self.assertIn({"text": "ls", "code": True}, parsed[0]["items"][0]["spans"])
+
+    def test_list_carries_flat_content_for_search(self):
+        # plain_text() in app/api.py reads `content`; a block without one is
+        # invisible to search and to the sidebar preview.
+        self.assertEqual(blocks.parse("- one\n- two")[0]["content"], "one two")
+
+    def test_divider_is_not_a_list(self):
+        self.assertEqual(types(blocks.parse("---")), ["divider"])
+
+    def test_a_list_inside_a_fence_stays_code(self):
+        self.assertEqual(types(blocks.parse("```\n- not a list\n```")), ["code"])
+
+
+class TestTables(unittest.TestCase):
+    SIMPLE = "| Flag | Meaning |\n|------|---------|\n| -x   | extra   |"
+
+    def test_pipe_table_becomes_a_table_block(self):
+        parsed = blocks.parse(self.SIMPLE)
+        self.assertEqual(types(parsed), ["table"])
+        self.assertEqual([c["content"] for c in parsed[0]["head"]], ["Flag", "Meaning"])
+        self.assertEqual([c["content"] for c in parsed[0]["rows"][0]], ["-x", "extra"])
+
+    def test_alignment_markers_are_accepted(self):
+        parsed = blocks.parse("| a | b |\n|:--|--:|\n| 1 | 2 |")
+        self.assertEqual(types(parsed), ["table"])
+
+    def test_pipes_without_a_separator_stay_prose(self):
+        # A single line with a pipe in it is far more often prose than a table.
+        self.assertEqual(types(blocks.parse("choose a | b for the shell")), ["text"])
+
+    def test_short_row_is_padded_to_the_header(self):
+        parsed = blocks.parse("| a | b |\n|---|---|\n| 1 |")
+        self.assertEqual([c["content"] for c in parsed[0]["rows"][0]], ["1", ""])
+
+    def test_long_row_is_trimmed_to_the_header(self):
+        parsed = blocks.parse("| a | b |\n|---|---|\n| 1 | 2 | 3 |")
+        self.assertEqual(len(parsed[0]["rows"][0]), 2)
+
+    def test_escaped_pipe_stays_inside_the_cell(self):
+        parsed = blocks.parse("| a | b |\n|---|---|\n| x \\| y | 2 |")
+        self.assertEqual(parsed[0]["rows"][0][0]["content"], "x | y")
+
+    def test_cells_carry_inline_spans(self):
+        parsed = blocks.parse("| a | b |\n|---|---|\n| `code` | **bold** |")
+        self.assertIn({"text": "code", "code": True}, parsed[0]["rows"][0][0]["spans"])
+
+    def test_table_ends_at_the_first_non_row(self):
+        parsed = blocks.parse(self.SIMPLE + "\n\nafter the table")
+        self.assertEqual(types(parsed), ["table", "text"])
+
+    def test_table_carries_flat_content_for_search(self):
+        self.assertEqual(blocks.parse(self.SIMPLE)[0]["content"], "Flag Meaning -x extra")
+
+
 class TestInlineSpans(unittest.TestCase):
     def test_partial_bold_becomes_spans(self):
         parsed = blocks.parse("**this** and **that**")

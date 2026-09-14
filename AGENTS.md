@@ -27,6 +27,8 @@ never accidentally edit code.
 - **llm-api** — LLM endpoint, timeout, retry, error handling, model/mode picker
 - **design-directives** — how response blocks map to UI formatting, inline spans
 - **packaging** — building the PyInstaller executables for `app/` and `server/`
+- **planning** — how to write a task plan before editing: half, rules, files
+  in order, "Done when" tied to a test
 
 ## Source of truth
 

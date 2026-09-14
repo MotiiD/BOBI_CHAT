@@ -9,6 +9,10 @@
   --mono: "Cascadia Code", "SF Mono", Consolas, "Liberation Mono", monospace;
   --radius: 10px;
   --speed: 120ms;
+  /* One reading column, shared by the transcript and the composer under it so
+     an answer and the box it was typed into line up on the same two edges. */
+  --col: 740px;
+  --reading: 15px;
 }
 
 /* color-scheme is what tells the browser to paint NATIVE widgets dark -- the
@@ -32,27 +36,63 @@
   --success: #5fd39a;
   --warning: #e8b64c;
   --error: #f2777a;
+  /* Code sits below the page surface in both themes -- it has to read as a
+     separate material, not as more page. */
+  --bg-code: #0c0e13;
+  /* Callout tints are the accent hue at low alpha rather than a mixed hex, so
+     one value works over either theme's background. */
+  --tint-info: rgba(110, 168, 254, 0.10);
+  --tint-success: rgba(95, 211, 154, 0.10);
+  --tint-warning: rgba(232, 182, 76, 0.10);
+  --tint-error: rgba(242, 119, 122, 0.11);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
 }
 
-/* Warm paper rather than white. Pure #fff next to a dark UI reads as a
-   flashlight; the beige greys keep the contrast without the glare. */
+/* Dimmed warm grey, not paper-white. Two rules hold this theme together:
+
+   1. The page sits around 90% lightness and nothing large goes above it. A
+      near-white canvas filling a desktop window reads as a flashlight, and no
+      amount of care over the text contrast fixes that -- the surface itself
+      is the glare.
+   2. Surfaces keep the SAME order as the dark theme: the sidebar below the
+      page, raised surfaces above it, code below it. Light used to invert the
+      middle one -- raised was darker than the canvas -- so table headers,
+      code strips and hover states read as holes punched in the page instead
+      of cards lifted off it. That inversion, not the brightness alone, is
+      what made this theme look muddy.
+
+   What is left of the near-white is spent where it means something: the box
+   you type into, and the rows of a table you read across. */
 [data-theme="light"] {
   color-scheme: light;
-  --bg: #faf6ee;
-  --bg-side: #f2ece0;
-  --bg-raised: #ede6d8;
-  --bg-input: #fffcf6;
-  --border: #ddd3c2;
-  --text: #2c2822;
-  --text-dim: #6b6255;
-  --text-faint: #9a9082;
-  --accent: #2f6bcb;
+  --bg: #e9e5dc;
+  --bg-side: #ded9ce;
+  --bg-raised: #f4f1ea;
+  --bg-input: #fbfaf6;
+  --border: #cec8b9;
+  --text: #2a2822;
+  --text-dim: #5c5749;
+  /* Darkened along with the page: on the old near-white canvas this grey was
+     legible, on a dimmed one it fell under 3:1. Timestamps and hints are
+     secondary, not decorative. */
+  --text-faint: #7a7466;
+  --accent: #2d63b8;
   --accent-ink: #ffffff;
-  --bubble-user: #e8ddc7;
-  --info: #2f6bcb;
-  --success: #1f8257;
-  --warning: #96690a;
-  --error: #bd3538;
+  --bubble-user: #d8d1c0;
+  /* Darkened from the dark theme's hues: the same colour that reads as a
+     highlight on near-black is a pastel on near-white. */
+  --info: #2d63b8;
+  --success: #1c7550;
+  --warning: #8a5d08;
+  --error: #b02f32;
+  /* Code sits below the page here too, the way it does in dark -- and far
+     enough below it to read as a slab rather than as an outlined rectangle. */
+  --bg-code: #dcd7c6;
+  --tint-info: rgba(45, 99, 184, 0.08);
+  --tint-success: rgba(28, 117, 80, 0.09);
+  --tint-warning: rgba(138, 93, 8, 0.10);
+  --tint-error: rgba(176, 47, 50, 0.08);
+  --shadow: 0 1px 2px rgba(60, 50, 32, 0.09);
 }
 
 * { box-sizing: border-box; }
@@ -185,6 +225,127 @@ html, body {
   color: var(--text-faint);
 }
 
+/* ── Profiles ──────────────────────────────────────────────── */
+
+.profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.profile-current {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+
+.link-btn {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.link-btn:hover { background: var(--bg-raised); }
+
+/* The picker sits over everything: until a profile is chosen there is no
+   history to show behind it and every call would be refused anyway. */
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.modal-box {
+  width: 100%;
+  max-width: 380px;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-raised);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.35);
+}
+.modal-box h2 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
+.modal-sub { margin: 0 0 16px; font-size: 12px; color: var(--text-faint); }
+
+/* Caps at roughly five rows and scrolls: a household's worth of profiles must
+   not push the "create" field off the bottom of a phone screen. */
+.profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 232px;
+  overflow-y: auto;
+  margin-bottom: 14px;
+}
+.profile-empty {
+  padding: 10px 2px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.profile-row-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  text-align: start;
+  cursor: pointer;
+  transition: border-color var(--speed), background var(--speed);
+}
+.profile-row-btn:hover { border-color: var(--accent); background: var(--bg-input); }
+.profile-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-row-meta { flex: 0 0 auto; font-size: 11px; color: var(--text-faint); }
+
+.profile-new-row { display: flex; gap: 8px; }
+#profile-new {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+}
+#profile-new::placeholder { color: var(--text-faint); }
+#profile-new:focus { outline: none; border-color: var(--accent); }
+
+#profile-create {
+  flex: 0 0 auto;
+  padding: 9px 15px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+#profile-create:hover { opacity: 0.88; }
+
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
 .dot-online { background: var(--success); }
 .dot-offline { background: var(--error); }
@@ -232,116 +393,228 @@ html, body {
 
 /* ── Messages ──────────────────────────────────────────────── */
 
-.messages { flex: 1; overflow-y: auto; padding: 24px 20px 8px; outline: none; }
+.messages { flex: 1; overflow-y: auto; padding: 28px 24px 10px; outline: none; }
 
-.turn { max-width: 760px; margin: 0 auto 20px; }
+.turn {
+  max-width: var(--col);
+  margin: 0 auto 28px;
+  font-size: var(--reading);
+}
+
+/* Only the newest turn animates. renderMessages() rebuilds the whole
+   transcript, so animating every .turn would replay the entrance of the
+   entire chat every time a reply lands. */
+.turn:last-child { animation: turn-in 200ms ease-out both; }
+@keyframes turn-in {
+  from { opacity: 0; transform: translateY(7px); }
+  to   { opacity: 1; transform: none; }
+}
+
 .turn-user { display: flex; justify-content: flex-end; }
 
 .bubble {
-  max-width: 78%;
-  padding: 9px 13px;
-  border-radius: var(--radius);
+  max-width: 82%;
+  padding: 10px 15px;
+  /* Square-ish corner on the side the message came from -- the one detail
+     that makes a bubble read as spoken by someone rather than as a card. */
+  border-radius: 16px 16px 5px 16px;
   background: var(--bubble-user);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
-.blocks { line-height: 1.6; }
-.blocks > * { margin: 0 0 12px; }
+/* ── Answer body ───────────────────────────────────────────── */
+
+.blocks { line-height: 1.7; }
+.blocks > * { margin: 0 0 15px; }
 .blocks > *:last-child { margin-bottom: 0; }
 .blocks p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .blocks strong { font-weight: 600; color: var(--text); }
 
 /* Inline `code` from a span. Scoped away from .code-wrap so the fenced-block
-   styling above is untouched. */
+   styling below is untouched. */
 .inline-code {
-  padding: 1px 5px;
-  border-radius: 4px;
+  padding: 0.12em 0.4em;
+  border-radius: 5px;
   background: var(--bg-raised);
   border: 1px solid var(--border);
   font-family: var(--mono);
-  font-size: 0.9em;
+  font-size: 0.86em;
   overflow-wrap: anywhere;
 }
-.blocks h1 { font-size: 19px; }
-.blocks h2 { font-size: 16px; }
-.blocks h3 { font-size: 14px; }
-.blocks h1, .blocks h2, .blocks h3 { font-weight: 600; margin-top: 4px; }
-.blocks hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+
+/* Ems, not px: headings scale with the reading size instead of being pinned
+   to the chrome's 14px. */
+.blocks h1 { font-size: 1.35em; }
+.blocks h2 { font-size: 1.15em; }
+.blocks h3 { font-size: 1em; }
+.blocks h1, .blocks h2, .blocks h3 {
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  margin: 26px 0 9px;
+}
+/* A heading that opens the answer must not push it down a line. */
+.blocks > *:first-child { margin-top: 0; }
+.blocks hr { border: 0; border-top: 1px solid var(--border); margin: 22px 0; }
+
+/* ── Lists ─────────────────────────────────────────────────── */
+
+/* padding-inline-start, not padding-left: a Hebrew list hangs its markers on
+   the right, and the indent has to move with them. */
+.md-list { padding-inline-start: 1.5em; }
+.md-list li { margin: 6px 0; padding-inline-start: 2px; overflow-wrap: anywhere; }
+.md-list li::marker { color: var(--text-faint); }
+ol.md-list > li::marker { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+
+/* Nested lists are part of the item above them, so they close up against it
+   rather than keeping the full between-block gap. */
+.md-list .md-list { margin: 6px 0 0; }
+ul.md-list { list-style: disc; }
+ul.md-list ul.md-list { list-style: circle; }
+ul.md-list ul.md-list ul.md-list { list-style: square; }
+
+/* ── Tables ────────────────────────────────────────────────── */
+
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-raised);
+}
+.md-table { border-collapse: collapse; width: 100%; font-size: 0.93em; }
+
+/* text-align: start keeps a Hebrew table's cells against the right edge. */
+.md-table th, .md-table td {
+  padding: 9px 13px;
+  text-align: start;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+/* The whole table is a card lifted off the page, with the header in the
+   deeper tone. Rows on the page colour looked like the grid had no body. */
+.md-table thead th {
+  background: var(--bg-side);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.md-table tbody td { background: var(--bg-raised); }
+.md-table tbody tr:last-child td { border-bottom: 0; }
+
+/* ── Callouts ──────────────────────────────────────────────── */
 
 /* border-inline-start, not border-left: with dir="auto" a Hebrew callout flips
    to RTL and the accent bar has to follow the text to the right edge. */
 .box {
-  padding: 10px 13px;
-  border-radius: 8px;
+  padding: 11px 14px;
+  border-radius: 9px;
   border-inline-start: 3px solid var(--info);
-  background: var(--bg-raised);
+  background: var(--tint-info);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.box-info    { border-inline-start-color: var(--info); }
-.box-success { border-inline-start-color: var(--success); }
-.box-warning { border-inline-start-color: var(--warning); }
-.box-error   { border-inline-start-color: var(--error); color: var(--error); }
+.box-info    { border-inline-start-color: var(--info);    background: var(--tint-info); }
+.box-success { border-inline-start-color: var(--success); background: var(--tint-success); }
+.box-warning { border-inline-start-color: var(--warning); background: var(--tint-warning); }
+/* Tinted, not red-on-page: the border and wash carry the severity, and the
+   message itself stays as readable as the rest of the answer. */
+.box-error   { border-inline-start-color: var(--error);   background: var(--tint-error); }
 
-.code-wrap { position: relative; }
-.code-wrap pre {
-  margin: 0;
-  padding: 12px 14px;
+/* ── Code ──────────────────────────────────────────────────── */
+
+.code-wrap {
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-side);
-  overflow-x: auto;
+  border-radius: 10px;
+  background: var(--bg-code);
+  /* Clips the code's own corners to the card's radius, so a long first line
+     cannot paint over the rounded edge. */
+  overflow: hidden;
+  box-shadow: var(--shadow);
 }
-.code-wrap code { font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 6px 5px 13px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border);
+}
 .code-lang {
-  position: absolute; top: 8px; right: 46px;
-  font-size: 10px; color: var(--text-faint);
-  text-transform: uppercase; letter-spacing: 0.08em;
+  font-size: 10px;
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  /* The strip is inside dir="auto" content; pin it LTR so a language name
+     never jumps to the other end in a Hebrew answer. */
+  direction: ltr;
+}
+
+.code-wrap pre { margin: 0; padding: 13px 14px; overflow-x: auto; direction: ltr; }
+.code-wrap code {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  tab-size: 2;
 }
 
 .copy-btn {
-  position: absolute; top: 6px; right: 6px;
-  padding: 3px 8px;
-  border: 1px solid var(--border);
+  padding: 3px 9px;
+  border: 1px solid transparent;
   border-radius: 6px;
-  background: var(--bg-raised);
-  color: var(--text-dim);
+  background: transparent;
+  color: var(--text-faint);
+  font-family: inherit;
   font-size: 11px;
   cursor: pointer;
   opacity: 0;
-  transition: opacity var(--speed);
+  transition: opacity var(--speed), color var(--speed), background var(--speed);
 }
+/* Revealed on hover anywhere in the answer, not just over the block itself --
+   reaching for it should not require finding its exact edge first. */
 .code-wrap:hover .copy-btn, .turn-bot:hover .copy-btn { opacity: 1; }
-.copy-btn:hover { color: var(--text); }
+.copy-btn:hover { background: var(--bg); color: var(--text); border-color: var(--border); }
+.copy-btn:focus-visible { opacity: 1; outline: 1px solid var(--accent); }
 
-.turn-bot { position: relative; padding-right: 4px; }
+/* ── Turn footer ───────────────────────────────────────────── */
+
+.turn-bot { position: relative; }
 .turn-foot {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-top: 8px;
+  gap: 4px;
+  margin-top: 10px;
+  margin-inline-start: -9px;   /* pull the first button's padding off the text edge */
   font-size: 11px;
   color: var(--text-faint);
   opacity: 0;
   transition: opacity var(--speed);
 }
 .turn-bot:hover .turn-foot, .turn-foot.always { opacity: 1; }
+.turn-foot:focus-within { opacity: 1; }
+.turn-foot > span { padding-inline: 9px; }
 
-.retry-btn {
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+.act-btn {
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
   background: transparent;
-  color: var(--accent);
+  color: var(--text-faint);
   font-family: inherit;
   font-size: 11px;
   cursor: pointer;
+  transition: background var(--speed), color var(--speed), border-color var(--speed);
 }
-.retry-btn:hover { background: var(--bg-raised); }
+.act-btn:hover { background: var(--bg-raised); color: var(--text); border-color: var(--border); }
+.retry-btn { color: var(--accent); }
+
+/* ── Thinking ──────────────────────────────────────────────── */
 
 .thinking { display: flex; align-items: center; gap: 9px; color: var(--text-dim); }
+.pips { display: inline-flex; gap: 4px; }
 .thinking .pip {
   width: 6px; height: 6px; border-radius: 50%;
   background: currentColor;
@@ -350,15 +623,42 @@ html, body {
 .thinking .pip:nth-child(2) { animation-delay: 0.18s; }
 .thinking .pip:nth-child(3) { animation-delay: 0.36s; }
 @keyframes pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
-.thinking .elapsed { font-size: 11px; color: var(--text-faint); margin-left: 4px; }
+
+/* A highlight travelling across the word. background-clip:text needs a
+   transparent fill, so the -webkit- prefix stays: without it the text is
+   invisible on any engine that clips but does not honour the unprefixed
+   property. */
+.shimmer {
+  font-size: 13.5px;
+  background: linear-gradient(
+    100deg, var(--text-faint) 20%, var(--text) 45%, var(--text-faint) 70%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 1.8s linear infinite;
+}
+@keyframes shimmer {
+  from { background-position: 130% 0; }
+  to   { background-position: -70% 0; }
+}
+.thinking .elapsed { font-size: 11px; color: var(--text-faint); }
+
+/* People who ask for less motion get the content, not the choreography. */
+@media (prefers-reduced-motion: reduce) {
+  .turn:last-child { animation: none; }
+  .shimmer { animation: none; color: var(--text-dim); background: none; }
+  .thinking .pip { animation: none; opacity: 0.6; }
+}
 
 .empty {
-  max-width: 760px;
-  margin: 14vh auto 0;
+  max-width: var(--col);
+  margin: 16vh auto 0;
   text-align: center;
   color: var(--text-faint);
 }
-.empty h2 { font-size: 17px; font-weight: 500; color: var(--text-dim); margin: 0 0 6px; }
+.empty-mark { font-size: 26px; line-height: 1; color: var(--accent); margin-bottom: 14px; }
+.empty h2 { font-size: 22px; font-weight: 500; color: var(--text); margin: 0 0 8px; }
 .empty p { margin: 0; font-size: 13px; }
 
 /* ── Composer ──────────────────────────────────────────────── */
@@ -367,7 +667,7 @@ html, body {
   display: flex;
   align-items: flex-end;
   gap: 10px;
-  max-width: 760px;
+  max-width: var(--col);
   width: 100%;
   margin: 0 auto;
   padding: 10px 20px 0;
@@ -523,12 +823,21 @@ html, body {
 .composer-hint {
   display: flex;
   justify-content: space-between;
-  max-width: 760px;
+  gap: 16px;
+  max-width: var(--col);
   margin: 0 auto;
   padding: 6px 20px 12px;
   font-size: 11px;
   color: var(--text-faint);
 }
+/* The left hint gives way first: "waiting for a reply…" is the half that is
+   actually telling you something. */
+.composer-hint > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#pending-note { flex: 0 0 auto; }
 
 .scroll-hint {
   position: absolute;

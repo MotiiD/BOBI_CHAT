@@ -1,19 +1,25 @@
 # BOBI-BOT — Handoff
 
-**For the agent picking this up.** Tasks 1, 4 and 6 below are done — the LLM
-is wired, the UI has been run and fixed, both halves package into
-executables. What's left is Tasks 2, 3, 5 and the optional Task 7. Each task
-still states what "done" means and how to prove it.
+**For the agent picking this up.** Tasks 1, 4, 6 and 8–11 below are done — the
+LLM is wired, the UI has been run and fixed, both halves package into
+executables, the app now runs as *either* a desktop window or a LAN web server
+with per-person profiles, and the answer rendering and light theme have been
+rebuilt. What's left is Tasks 2, 3, 5 and the optional Task 7. Each task still
+states what "done" means and how to prove it.
 
 ---
 
 ## 0. Orientation — do this first, it is 15 minutes
 
 ```
-python -m unittest discover -s tests      # 141 tests, must be green before you touch anything
+python -m unittest discover -s tests      # 228 tests, must be green before you touch anything
 python server/main.py                     # terminal 1
 python app/main.py                        # terminal 2  (needs: pip install pywebview)
 ```
+
+What that second command opens depends on `"mode"` in `app/config.json`:
+`"app"` (the default) is the desktop window, `"web"` is an HTTP server with no
+window at all — browsers on the network are the UI. See Task 8.
 
 Read, in this order:
 
@@ -26,6 +32,8 @@ Read, in this order:
 5. `.github/skills/design-directives/SKILL.md` — block types and inline spans.
 6. `.github/skills/packaging/SKILL.md` — before touching the PyInstaller
    builds or `.vscode/tasks.json`.
+7. `.github/skills/planning/SKILL.md` — before starting any task below, or
+   adding a new one. The tasks here are written in the format it describes.
 
 ### Rules that are not yours to change
 
@@ -40,6 +48,9 @@ Breaking one of these produces a bug that surfaces far from its cause.
 | A failed LLM call is never stored as an assistant turn | It gets replayed to the model on every later turn as though it said it |
 | `textContent`, never `innerHTML` | Block content is model output |
 | History never crosses the queue | The server owns context window 2; the app must not get a vote |
+| `app.js` picks its transport from **`location.protocol`**, never by probing for `window.pywebview` | pywebview injects its bridge *after* page scripts run, with a wholesale `window.pywebview = {...}`. Probing for it inside the app always misses, and the failure is silent — see Task 11 |
+| A profile's id **is** the `client_id` it sends | That is the entire isolation mechanism in web mode; the queue's existing routing does the rest |
+| Both themes stack surfaces in the same order (sidebar below the page, raised above, code below) | A theme that inverts one turns its own cards into holes — see Task 10 |
 
 If the API document forces you to break one of these, stop and say so. It means
 the API has a requirement the design did not anticipate, and that is a
@@ -203,16 +214,157 @@ Low priority. It is a slow leak, not a bug.
 
 ---
 
+## Task 8 — Two run modes, and profiles in web mode ✅ Done
+
+`"mode"` in `app/config.json` decides what `app/main.py` becomes. The two are
+**exclusive**: one process is either a window or a server, never both. Running
+both at once used to mean two servers fighting over one port, and a desktop
+window quietly serving the LAN is not something anyone should get by accident.
+
+| | `"mode": "app"` | `"mode": "web"` |
+|---|---|---|
+| Opens | A desktop window | Nothing — an HTTP server on `web.host:web.port` |
+| Transport | pywebview `js_api` bridge | `POST /api/<method>` as JSON |
+| History | One, from `client_id` | One **per profile** |
+| Stops with | Closing the window | Ctrl+C |
+
+**Web mode is unauthenticated on purpose.** The owner asked for it: any host
+that can reach the port can use it, read every profile's chats, and spend LLM
+calls. The earlier token and the fail-closed rule (non-loopback required a
+token) were removed deliberately — do not reintroduce either as a "fix".
+
+One check does remain, and it is load-bearing: `/api/` requires
+`Content-Type: application/json`. A page on another site can make a visitor's
+browser POST here without asking, but only as a CORS "simple request" — form
+encodings and `text/plain`, never JSON, which needs a preflight this server
+does not answer. It costs the real UI nothing and closes the only door a
+tokenless server leaves open. `test_non_json_content_type_is_refused` pins it.
+
+**Profiles** (`app/profiles.py`) exist because a server on a network has more
+than one user while a desktop window has exactly one. Each profile gets its own
+history folder *and its own `client_id`* — and that second half is why nothing
+in the message contract had to change. The server already echoes `client_id`
+back on every response and each `Api` already ignored replies that were not its
+own; a profile is simply another client. The browser picks one on first visit
+and remembers it; "Switch" in the sidebar changes it.
+
+```
+history/
+  profiles.json                     the registry
+  <profile-id>/<session-id>.json    that profile's chats
+```
+
+### Still true, still worth knowing
+
+- `app/main.py` and `server/main.py` are **both named `main`**. Anything that
+  imports one by name poisons `sys.modules` for the other — this broke 24
+  `test_server` tests the moment a test imported the app's. `tests/test_modes.py`
+  loads it by path as `bobi_app_main`; do the same.
+- Web mode's server runs in the **main thread** (`serve_forever`). There is no
+  window to outlive it and no daemon thread to leak.
+
+---
+
+## Task 9 — Typed lists and tables in answers ✅ Done
+
+`server/blocks.py` previously recognised only fences, headings, rules and
+quotes, so every bullet and every pipe table arrived as literal markdown text.
+Since that is most of what a model actually emits, answers did not read like
+answers. Two block types were added — `list` and `table` — plus a code card
+with a language/copy strip. Full shapes and properties are in
+`.github/skills/design-directives/SKILL.md`.
+
+Three parsing decisions that look like bugs if you do not know them:
+
+- **A blank line does not end a list.** Models write loose lists; splitting
+  there restarts an ordered list's numbering halfway down.
+- **A changed marker starts a new list.** `1.` after `-` is a different list.
+- **A line with a pipe is not a table** unless a `|---|` separator sits under
+  it. Prose contains pipes far more often than tables do.
+
+List items are **flat**, each carrying its own `level`; the front end rebuilds
+the nesting with a stack. A flat array cannot describe an impossible tree, so a
+level that jumps 0→2 degrades to one extra nesting instead of throwing.
+
+### Done when
+
+`tests/test_blocks.py` is green (46 tests, 20 of them for these two types), and
+`plain_text()` in `app/api.py` still sees both — they carry a flat `content`
+alongside their structure precisely so search and the sidebar preview keep
+working.
+
+---
+
+## Task 10 — Light theme rebuilt ✅ Done
+
+The old light theme was reported as "very bright and doesn't look good", and
+brightness was only half of it. The real defect was structural: `--bg-raised`
+was set *darker* than the page, inverting the dark theme's order, so every
+element that means "raised" — table headers, the code strip, hovers — rendered
+as a hole punched in the paper.
+
+Now the page sits near 90% lightness, nothing large goes above it, and both
+themes stack surfaces the same way. What is left of the near-white is spent
+where it means something: the box you type into, and table rows.
+
+Contrast was measured, not eyeballed: body text 11.7:1, dimmed 5.7:1, faint
+3.7:1 against the page. `--text-faint` had to darken along with the page — at
+its old value it fell to 2.7:1 once the canvas dimmed, and timestamps went
+grey-on-grey. If you dim the page further, re-check that number first; it is
+the one that runs out before the others.
+
+---
+
+## Task 11 — Transport and status robustness ✅ Done
+
+Three defects found by running the thing rather than by reading it:
+
+1. **The app window silently used the HTTP transport.** `app.js` decided its
+   transport by probing `window.pywebview` at parse time, but pywebview injects
+   that object *after* page scripts run (`webview/js/api.js` line 1 is a
+   wholesale assignment) and only then fires `pywebviewready`. So the window
+   installed the browser shim over a `file://` page where a relative `fetch`
+   has no origin, boot died on the first null answer before the poll loops
+   started, and the status line froze on the `"connecting…"` that ships in
+   `index.html`. A working bridge sat unused a metre away. The scheme decides
+   it now; see the rules table above. Boot also starts its poll loops *first*
+   and reports a dead bridge instead of freezing.
+2. **A body of arbitrary bytes killed the handler thread.** `json.loads` on
+   bytes raises `UnicodeDecodeError`, which is **not** a `JSONDecodeError`, so
+   the `except` missed it and the caller got a dropped connection with no
+   reply. Harmless when only the local UI could reach the port; not harmless
+   once web mode let anyone reach it.
+3. **Online is now sticky.** The app calls the server online if it looked alive
+   within `HEARTBEAT_GOOD_WITHIN` (15s), and offline only on no file at all, an
+   explicit non-`"online"` status, or that window passing *with the file
+   unchanged*. The server stamps every 2s, so one late beat is not evidence of
+   anything — it used to flip the dot to red mid-conversation. A file that
+   keeps *changing* counts as alive whatever its timestamp says, because two
+   machines rarely agree about the clock and a phone can now be the thing
+   showing the dot. The first sighting of a file never grants life: a killed
+   server's leftover heartbeat is also "new to us".
+
+The lesson from #1 is Task 4's, again: **look at it running.** Every one of
+these passed type checks and unit tests while being visibly broken.
+
+---
+
 ## Definition of done for the whole project
 
 - [x] Task 1 — real LLM wired.
 - [x] Task 4 — UI run on a real window, defects fixed.
 - [x] Task 6 — both halves package into executables.
+- [x] Task 8 — app/web modes, and profiles in web mode.
+- [x] Task 9 — lists and tables as typed blocks.
+- [x] Task 10 — light theme rebuilt.
+- [x] Task 11 — transport and heartbeat robustness.
 - [ ] Task 2 — real tokenizer.
 - [ ] Task 3 — real summarization on eviction.
 - [ ] Task 5 — cap prompt length.
 - [ ] Task 7 — sweep responses for dead clients *(optional)*.
-- [x] `python -m unittest discover -s tests` green (141 tests).
+- [x] `python -m unittest discover -s tests` green (228 tests).
+- [x] Web mode driven for real: two profiles, separate histories, separate
+      `client_id`s in the queue, neither seeing the other's chats.
 - [x] Two terminals, real model, a multi-turn conversation that demonstrably
       remembers earlier turns.
 - [x] Kill the server mid-answer: the app shows an error with a retry, and the
@@ -237,12 +389,18 @@ Low priority. It is a slow leak, not a bug.
 - **Do not rewrite `llm_client.py`'s transport** because the shape did not fit.
   Change the two adapter methods. If that is genuinely not enough, say why
   first.
+- **Do not put authentication back into web mode** on your own judgement. It is
+  open because the owner asked for it (Task 8). The JSON content-type check is
+  not authentication and must stay.
+- **Do not detect the transport by probing `window.pywebview`.** It is the one
+  thing guaranteed absent at the moment that check would run inside the app.
 
 ## Where things live
 
 | Question | File |
 |---|---|
-| What goes on the wire | `.github/skills/message-contract/SKILL.md` |
+| What goes on the wire, and the heartbeat rules | `.github/skills/message-contract/SKILL.md` |
+| The two run modes, web host/port, profiles | `README.md`, "Two modes" and "Profiles" |
 | How the queue is safe | `.github/skills/folder-queue/SKILL.md` |
 | How to wire the LLM, the model/mode picker | `.github/skills/llm-api/SKILL.md` |
 | What a block is, how it renders, inline spans | `.github/skills/design-directives/SKILL.md` |

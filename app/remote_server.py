@@ -1,0 +1,218 @@
+"""The HTTP server behind web mode: the chat UI in a browser, on the LAN.
+
+pywebview's own built-in file server (webview.http.BottleServer) exists only
+to satisfy WebView2's requirement that local resources be loaded over HTTP.
+Its host is hardcoded to 127.0.0.1 *inside the library* -- not something
+create_window() exposes -- and its js_api bridge only exists inside that one
+native window; a browser tab pointed at it would have no window.pywebview at
+all.
+
+This is an independent server: standard-library http.server, bound to whatever
+host the config's `web` block says, serving the same web/ assets, and exposing
+Api's methods as JSON endpoints instead of through the js_api bridge. app.js
+picks its transport from the URL scheme -- see the top of app.js.
+
+Two things differ from the desktop window, and both follow from "anyone on the
+network can open this":
+
+  * No auth. Any host that can reach the port can use it.
+  * Profiles. Every API call carries an `X-Profile-Id` header naming whose
+    history it acts on; calls without one are refused with 409 so the UI knows
+    to ask. See profiles.py.
+"""
+
+import json
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+# Every Api method the front end may call remotely. An explicit allowlist,
+# not "every public method" -- adding a method to Api must not silently
+# expand what a browser on the LAN can reach.
+ALLOWED_METHODS = {
+    "get_sessions",
+    "new_session",
+    "load_session",
+    "rename_session",
+    "delete_session",
+    "get_status",
+    "send_prompt",
+    "retry",
+    "cancel",
+    "poll_response",
+}
+
+# Handled by the server itself rather than by an Api, because they are what the
+# caller uses to find out which Api it should be talking to. These are the only
+# endpoints reachable without a profile.
+PROFILE_METHODS = {"list_profiles", "create_profile"}
+
+PROFILE_HEADER = "X-Profile-Id"
+
+_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+}
+
+
+def _make_handler(profiles, web_dir, log):
+    # One lock shared by every request this server handles. Api was written
+    # assuming a single caller at a time (pywebview's own js_api dispatch);
+    # ThreadingHTTPServer hands each request its own thread, so without this,
+    # two remote clients acting at the same moment could interleave mutations
+    # of the same session's message list. Profiles narrow the blast radius --
+    # two people usually hold different Apis -- but they do not remove it: the
+    # profile registry itself is shared, and one profile open in two tabs is
+    # the same Api twice.
+    lock = threading.Lock()
+    web_dir_norm = os.path.normpath(web_dir)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            log(f"web: {self.address_string()} {fmt % args}")
+
+        def _send_json(self, status, payload):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            # Static assets only (index.html/app.js/style.css).
+            path = urlsplit(self.path).path
+            if path == "/":
+                path = "/index.html"
+            target = os.path.normpath(os.path.join(web_dir, path.lstrip("/")))
+            if not target.startswith(web_dir_norm) or not os.path.isfile(target):
+                self.send_response(404)
+                self.end_headers()
+                return
+            content_type = _CONTENT_TYPES.get(
+                os.path.splitext(target)[1], "application/octet-stream"
+            )
+            with open(target, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if not self.path.startswith("/api/"):
+                self._send_json(404, {"error": "not found"})
+                return
+
+            # The one check that survives having no auth at all. A page on
+            # another site can make your browser POST here without asking you,
+            # but only as a "simple request" -- form encodings and text/plain,
+            # never application/json, which would need a CORS preflight this
+            # server does not answer. Requiring JSON therefore costs the real
+            # UI nothing (it always sends it) and closes the only door a
+            # tokenless server would otherwise leave open to any site you
+            # happen to be visiting.
+            content_type = (self.headers.get("Content-Type") or "").split(";")[0]
+            if content_type.strip().lower() != "application/json":
+                self._send_json(415, {"error": "expected application/json"})
+                return
+
+            method = self.path[len("/api/") :]
+            args = self._read_args()
+            if args is None:
+                return
+
+            if method in PROFILE_METHODS:
+                with lock:
+                    self._dispatch_profile(method, args)
+                return
+
+            if method not in ALLOWED_METHODS:
+                self._send_json(404, {"error": "unknown method"})
+                return
+
+            profile_id = (self.headers.get(PROFILE_HEADER) or "").strip()
+            api = profiles.api_for(profile_id) if profile_id else None
+            if api is None:
+                # 409, not 401: nothing is being refused for lack of a secret.
+                # The caller has to pick a profile first, and the UI turns this
+                # into the picker rather than into an error.
+                self._send_json(409, {"error": "no such profile"})
+                return
+
+            try:
+                with lock:
+                    result = getattr(api, method)(*args)
+            except Exception as exc:
+                # Never a raw traceback to a network caller.
+                log(f"web API call {method!r} failed: {exc}")
+                self._send_json(500, {"error": "internal error"})
+                return
+            self._send_json(200, result)
+
+        def _read_args(self):
+            """The positional arguments for this call, or None after replying."""
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            raw = self.rfile.read(length) if length else b"[]"
+            try:
+                # Decoded explicitly: json.loads() on BYTES raises
+                # UnicodeDecodeError for anything that is not valid UTF-8, and
+                # that is not a JSONDecodeError. Catching only the latter let a
+                # body of arbitrary bytes kill the handler thread and hang up
+                # on the caller with no reply at all -- reachable by anyone who
+                # can open the port, which in web mode is everyone.
+                args = json.loads(raw.decode("utf-8")) if raw.strip() else []
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "malformed request body"})
+                return None
+            return args if isinstance(args, list) else [args]
+
+        def _dispatch_profile(self, method, args):
+            if method == "list_profiles":
+                self._send_json(200, profiles.list())
+                return
+            created = profiles.create(args[0] if args else "")
+            if created is None:
+                self._send_json(400, {"error": "a profile needs a name"})
+                return
+            log(f"web: created profile {created['name']!r}")
+            self._send_json(200, created)
+
+    return Handler
+
+
+def create(config, profiles, web_dir, log):
+    """Build the web server described by config, without serving yet.
+
+    Returns (server, host, port). The port comes back from the socket, not
+    from the config: asking for port 0 (which the tests do) gets an
+    OS-assigned one, and the caller needs the real number to print a URL.
+    """
+    settings = config.get("web") or {}
+    host = (settings.get("host") or "127.0.0.1").strip()
+    # `settings.get("port") or 8765` would be wrong: 0 is a legitimate port
+    # value (the OS picks a free one) but is falsy, so `or` would silently
+    # override it with the default instead of honouring it.
+    port = settings.get("port")
+    port = 8765 if port is None else int(port)
+
+    handler = _make_handler(profiles, web_dir, log)
+    server = ThreadingHTTPServer((host, port), handler)
+    return server, host, server.server_port
+
+
+def serve_forever(server, log):
+    """Run the server in this thread until interrupted.
+
+    Web mode has no window and nothing else to do, so the server owns the main
+    thread -- there is no daemon thread to outlive.
+    """
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("web: stopped")
+    finally:
+        server.server_close()

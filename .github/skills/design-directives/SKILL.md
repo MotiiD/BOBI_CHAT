@@ -76,6 +76,35 @@ the language label. **No syntax highlighter.** Every one of them either brings
 a dependency or executes on model output, and the project runs on the standard
 library plus PyWebview.
 
+### `list`
+Bulleted or numbered list.
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `items` | array | (required) | Items, each `{content, level, spans?}` |
+| `ordered` | bool | `false` | Numbered when true, bulleted when false |
+| `content` | string | (required) | Every item's text joined by spaces, for search |
+| `items[].level` | int 0-2 | `0` | Nesting depth |
+
+Items are **flat**, each carrying its own `level`; `renderList()` rebuilds the
+nesting with a stack. A flat array cannot describe an impossible tree, so a
+level that jumps from 0 to 2 degrades to one extra nesting instead of throwing.
+Renders as `<ul class="md-list">` / `<ol class="md-list">`.
+
+### `table`
+Pipe table.
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `head` | array | `[]` | Header cells, each `{content, spans?}` |
+| `rows` | array | `[]` | Rows of cells in the same shape |
+| `content` | string | (required) | Every cell's text joined by spaces, for search |
+
+Rows are padded and trimmed to the header's width by the parser, so the grid is
+always rectangular. Renders as `<table class="md-table">` inside a
+`.table-wrap` that scrolls horizontally — a wide table must not widen the
+message column and take the prose around it sideways with it.
+
 ### `divider`
 Horizontal rule. No properties beyond `type`. Renders as `<hr>`.
 
@@ -83,8 +112,8 @@ Horizontal rule. No properties beyond `type`. Renders as `<hr>`.
 
 ## Server-side block generation
 
-`server/blocks.py` implements the parsed strategy. It recognises exactly four
-markers, chosen because they are the ones models emit unprompted:
+`server/blocks.py` implements the parsed strategy. It recognises the markers
+models emit unprompted, and nothing else:
 
 | Input | Block |
 |---|---|
@@ -92,16 +121,29 @@ markers, chosen because they are the ones models emit unprompted:
 | `#`, `##`, `###` at line start | `heading` with `level` |
 | `---`, `***`, `___` alone on a line | `divider` |
 | `> ` quoted region | `box`, style from the leading word |
+| `-`, `*`, `+`, `1.`, `1)` at line start | `list`, nesting from the indent |
+| `\|` row over a `\|---\|` separator | `table` |
 | anything else | `text` |
 
 Callout styles come from the first word of a quote: `note`/`info` → `info`,
 `tip`/`success` → `success`, `warning`/`caution` → `warning`,
 `danger`/`error` → `error`. A quote with no such word is `info`.
 
+List details worth knowing:
+
+- **A blank line does not end a list.** Models write loose lists with a gap
+  between the items; splitting there would restart an ordered list's numbering
+  halfway down.
+- **A changed marker starts a new list.** `1.` after `-` is a different list,
+  not a stray item in the one above.
+- **A wrapped line folds into the item above it.** The fold happens before
+  inline styling, so a `**bold**` split across two source lines still becomes
+  one span instead of two stray asterisks.
+
 Deliberate omissions:
 
-- **Lists are not a block type.** They survive as text with their bullets
-  intact, which reads correctly with `pre-wrap`.
+- **A line with a pipe in it is not a table** unless the line under it is the
+  `|---|` separator. Prose contains pipes far more often than tables do.
 - **An unclosed code fence runs to the end of the reply.** A truncated answer
   ending mid-fence should still show its code as code.
 - **Italic is not a span.** A single `*` or `_` appears too often in ordinary
@@ -112,7 +154,8 @@ Deliberate omissions:
 
 ## Inline spans
 
-`text`, `heading` and `box` may carry a `spans` array alongside `content` --
+`text`, `heading` and `box` -- and every list item and table cell -- may carry
+a `spans` array alongside `content` --
 inline styling as **data**, never markup. This is the one place the front end
 is allowed to render something other than a flat string, and it stays safe
 for the same reason blocks are: a span is `{"text": "...", "bold": true}` (or
@@ -160,10 +203,24 @@ produces a broken screen instead of a plain paragraph.
 
 - Dark by default, light available; both are CSS variable sets on
   `[data-theme]`. Never hard-code a colour in a rule that themes.
-- Boxes: tinted background plus a left border accent in the same hue. The
-  border is what carries the meaning at a glance.
-- Code: darker than the surrounding surface in both themes, monospace,
+- **Both themes stack their surfaces in the same order**: sidebar below the
+  page, `--bg-raised` above it, `--bg-code` below it. A theme that inverts one
+  of those turns its cards into holes. Light keeps its page near 90% lightness
+  and spends what is left of the near-white on the composer and table rows --
+  a near-white canvas is glare no matter how good the text contrast is.
+- **One reading column** (`--col`), shared by the transcript and the composer,
+  so an answer and the box it was typed into line up on the same two edges.
+  Answers set in `--reading` (15px) with a 1.7 line height; block sizes are in
+  `em` so they scale with it rather than with the 14px chrome.
+- The user's turn is a bubble against the end edge, the answer is unboxed body
+  text. Only one of the two is a message *from* someone.
+- Boxes: tinted background (`--tint-*`) plus a leading border accent in the
+  same hue. The border is what carries the meaning at a glance.
+- Code: a card with a header strip (language on the left, copy on the right)
+  over a body that reads as a separate material from the page. Monospace,
   horizontal scroll rather than wrapping -- wrapped code is misread code.
+- Motion is confirmation, not decoration: only the newest turn animates in,
+  and `prefers-reduced-motion` drops all of it.
 - One accent colour. It marks the send button, the active session, and focus
   rings, and nothing else.
 - Errors are a box with `style: "error"`, never red body text.

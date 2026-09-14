@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-from api import HEARTBEAT_STALE_AFTER, Api, plain_text
+from api import HEARTBEAT_GOOD_WITHIN, Api, plain_text
 
 
 def stamp(seconds_ago=0):
@@ -93,7 +93,7 @@ class TestStatus(AppTestCase):
     def test_stale_heartbeat_means_offline(self):
         # A server that was killed leaves its last heartbeat behind. The file
         # existing is not evidence that anything is running.
-        self.write_status(updated_at=stamp(HEARTBEAT_STALE_AFTER + 30), llm="stub")
+        self.write_status(updated_at=stamp(HEARTBEAT_GOOD_WITHIN + 30), llm="stub")
         api = self.make_api()
         self.assertFalse(api.get_status()["online"])
 
@@ -101,6 +101,66 @@ class TestStatus(AppTestCase):
         self.write_status(updated_at="not a date", llm="stub")
         api = self.make_api()
         self.assertFalse(api.get_status()["online"])
+
+    def test_explicit_offline_status_beats_any_grace(self):
+        # A server saying "I am going away" is not a missed heartbeat.
+        self.write_status(updated_at=stamp(), llm="stub")
+        api = self.make_api()
+        self.assertTrue(api.get_status()["online"])
+
+        self.write_status(updated_at=stamp(), llm="stub", status="stopping")
+        self.assertFalse(api.get_status()["online"])
+
+    def test_a_late_heartbeat_does_not_drop_a_good_server(self):
+        # The point of the grace window: the server stamps every 2s, and one
+        # slow beat (a long LLM call, a busy disk) used to flip the dot to red
+        # mid-conversation and then flip it straight back.
+        self.write_status(updated_at=stamp(), llm="stub")
+        api = self.make_api()
+        self.assertTrue(api.get_status()["online"])
+
+        # Now the stamp goes quiet, but not yet past the window.
+        self.write_status(updated_at=stamp(HEARTBEAT_GOOD_WITHIN - 1), llm="stub")
+        self.assertTrue(api.get_status()["online"])
+
+    def test_the_grace_window_does_run_out(self):
+        # A server that stops stamping altogether does eventually go red: the
+        # window is a grace period, not an amnesty.
+        self.write_status(updated_at=stamp(), llm="stub")
+        api = self.make_api()
+        self.assertTrue(api.get_status()["online"])
+
+        # The file stops changing and its stamp ages past the window. Only the
+        # clock stands between online and offline now, so wind it back rather
+        # than sleeping through it.
+        self.write_status(updated_at=stamp(HEARTBEAT_GOOD_WITHIN + 5), llm="stub")
+        api.get_status()                                   # sees the new file
+        api._last_good_at -= HEARTBEAT_GOOD_WITHIN + 1     # ...and 16s pass
+        self.assertFalse(api.get_status()["online"])
+
+    def test_a_changing_file_counts_as_alive_whatever_its_stamp_says(self):
+        # Two machines rarely agree about the clock, so a heartbeat written
+        # right now can read as minutes old on the device showing the dot.
+        # A file that keeps changing is a server that keeps running.
+        self.write_status(updated_at=stamp(600), llm="stub")
+        api = self.make_api()
+        self.assertFalse(api.get_status()["online"])  # first sighting: no evidence
+
+        self.write_status(updated_at=stamp(600), llm="stub", pid=999)
+        self.assertTrue(api.get_status()["online"])
+
+    def test_pickers_keep_their_options_while_the_server_is_away(self):
+        # Emptying the model list on a blip would drop the user's selection.
+        self.write_status(
+            updated_at=stamp(HEARTBEAT_GOOD_WITHIN + 60),
+            llm="stub",
+            models=["m1", "m2"],
+            default_model="m1",
+        )
+        api = self.make_api()
+        status = api.get_status()
+        self.assertFalse(status["online"])
+        self.assertEqual(status["models"], ["m1", "m2"])
 
     def test_stub_mode_is_reported_distinctly(self):
         # "Online but answering with the stub" has to look different from
@@ -273,6 +333,74 @@ class TestRetry(AppTestCase):
         self.assertEqual(messages[0]["request_id"], again["request_id"])
 
 
+class TestCancel(AppTestCase):
+    def test_cancel_records_a_stopped_turn(self):
+        api = self.make_api()
+        sent = api.send_prompt("Explain atomic writes")
+
+        result = api.cancel(sent["request_id"])
+        self.assertIsNotNone(result)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(result["session_id"], sent["session_id"])
+
+        messages = api.load_session(sent["session_id"])["messages"]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[1]["status"], "cancelled")
+        self.assertEqual(messages[1]["request_id"], sent["request_id"])
+
+    def test_cancel_drops_the_pending_entry(self):
+        api = self.make_api()
+        sent = api.send_prompt("Hello")
+        self.assertEqual(api.get_status()["pending"], 1)
+
+        api.cancel(sent["request_id"])
+        self.assertEqual(api.get_status()["pending"], 0)
+
+    def test_late_answer_to_a_cancelled_request_is_discarded(self):
+        # The server has no idea the request was cancelled and keeps working
+        # it -- its eventual answer must not reappear after the "Stopped."
+        # marker, or the cancel would look like it did nothing.
+        api = self.make_api()
+        sent = api.send_prompt("Hello")
+        api.cancel(sent["request_id"])
+        self.answer_all(status="ok", blocks=[{"type": "text", "content": "Late"}])
+
+        self.assertEqual(api.poll_response(), [])
+        self.assertFalse(
+            os.listdir(self.responses_dir), "late response should be discarded"
+        )
+        messages = api.load_session(sent["session_id"])["messages"]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[1]["status"], "cancelled")
+
+    def test_cancelling_twice_is_a_no_op_the_second_time(self):
+        api = self.make_api()
+        sent = api.send_prompt("Hello")
+        first = api.cancel(sent["request_id"])
+        second = api.cancel(sent["request_id"])
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        messages = api.load_session(sent["session_id"])["messages"]
+        self.assertEqual(len(messages), 2)  # not three
+
+    def test_cancel_of_an_unknown_request_is_a_no_op(self):
+        api = self.make_api()
+        api.send_prompt("Hello")
+        self.assertIsNone(api.cancel("no-such-request"))
+
+    def test_a_cancelled_turn_can_be_retried(self):
+        api = self.make_api()
+        sent = api.send_prompt("Explain atomic writes")
+        api.cancel(sent["request_id"])
+
+        again = api.retry(sent["request_id"])
+        self.assertIsNotNone(again)
+        messages = api.load_session(sent["session_id"])["messages"]
+        self.assertEqual(len(messages), 1)  # the cancelled exchange is gone
+        self.assertEqual(messages[0]["text"], "Explain atomic writes")
+        self.assertEqual(messages[0]["request_id"], again["request_id"])
+
+
 class TestExpiry(AppTestCase):
     def test_pending_request_expires_into_an_error(self):
         api = self.make_api(request_timeout=0.05)
@@ -422,6 +550,17 @@ class TestSidebarData(AppTestCase):
             {"type": "divider"},
         ]
         self.assertEqual(plain_text(blocks), "Title Body")
+
+    def test_plain_text_sees_structured_blocks(self):
+        # Lists and tables keep their text in `items` / `rows`, so they also
+        # carry a flat `content` -- without it a reply that is all bullets has
+        # an empty sidebar preview and cannot be searched for.
+        blocks = [
+            {"type": "list", "ordered": False, "content": "one two",
+             "items": [{"content": "one"}, {"content": "two"}]},
+            {"type": "table", "content": "Flag Meaning", "head": [], "rows": []},
+        ]
+        self.assertEqual(plain_text(blocks), "one two Flag Meaning")
 
     def test_usage_is_kept_for_the_context_meter(self):
         api = self.make_api()

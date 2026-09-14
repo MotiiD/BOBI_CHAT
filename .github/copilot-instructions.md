@@ -85,6 +85,8 @@ Load the matching skill before working in that area:
 - **design-directives** — block types, how they render, inline `spans`
 - **packaging** — building the two PyInstaller executables, and the gotchas
   that cost real time the first time around
+- **planning** — before any multi-file or cross-half change: which half,
+  which standing rules, which test proves it, what "done" means
 
 ## Tests
 

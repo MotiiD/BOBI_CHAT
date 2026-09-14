@@ -8,6 +8,76 @@
  * trust markup.
  */
 
+/* Which transport is this page on?
+ *
+ * The URL SCHEME decides it, and nothing else. The pywebview window loads
+ * these files off disk (file://); the remote server (app/remote_server.py)
+ * serves the very same files over HTTP to a browser tab.
+ *
+ * Testing `window.pywebview` here instead does not work, and the way it fails
+ * is silent: pywebview injects its bridge AFTER the page's own scripts run,
+ * with a wholesale `window.pywebview = {...}` assignment, and only then fires
+ * `pywebviewready`. So inside the app that test always misses, the HTTP shim
+ * below installs itself over a file:// page where a relative fetch has no
+ * origin to resolve against, the bridge that arrives a moment later replaces
+ * the shim object entirely, and the boot check at the end of this file --
+ * having already seen an `api` -- never waits for the real one. The window
+ * ends up with a working bridge sitting unused, no poll loop, and a status
+ * line frozen on whatever index.html shipped with. */
+const REMOTE = location.protocol === "http:" || location.protocol === "https:";
+
+/* No native bridge will ever appear in a browser tab, so synthesize a
+ * same-shaped api object that calls the same method names over HTTP. Nothing
+ * below this block needs to know which transport it is running on. */
+if (REMOTE) {
+  const REMOTE_METHODS = [
+    "get_sessions", "new_session", "load_session", "rename_session",
+    "delete_session", "get_status", "send_prompt", "retry", "cancel",
+    "poll_response", "list_profiles", "create_profile",
+  ];
+
+  const callRemote = (method) => async (...args) => {
+    let response;
+    try {
+      response = await fetch(`/api/${method}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          // Whose history this call acts on. The server refuses anything
+          // else with 409 until a profile has been chosen.
+          ...(profileId ? { "X-Profile-Id": profileId } : {}),
+        },
+        body: JSON.stringify(args),
+      });
+    } catch (e) {
+      return null; // server unreachable -- same shape as a pywebview bridge hiccup
+    }
+
+    if (response.status === 409) {
+      // The profile in this browser's storage is gone (deleted, or a fresh
+      // history folder). Forget it and ask again rather than looping on 409.
+      forgetProfile();
+      openProfilePicker();
+      return null;
+    }
+    return response.ok ? response.json() : null;
+  };
+
+  const api = {};
+  for (const name of REMOTE_METHODS) api[name] = callRemote(name);
+  window.pywebview = { api };
+}
+
+/* The chosen profile, remembered per browser. Web mode only: the desktop
+ * window has exactly one user and never asks. */
+let profileId = null;
+try {
+  profileId = REMOTE ? localStorage.getItem("bobi-profile") : null;
+} catch (e) {
+  /* storage can be unavailable in a locked-down browser; the choice just
+     will not persist across visits, which is not worth failing over */
+}
+
 const POLL_MS = 100;
 const STATUS_MS = 3000;
 
@@ -251,14 +321,24 @@ function renderBlock(block) {
       return autoDir(fillStyled(el("div", `box box-${style}`), block, content));
     }
 
+    case "list":
+      return renderList(block);
+
+    case "table":
+      return renderTable(block);
+
     case "code": {
+      // A titled card: language on the left of the strip, copy on the right,
+      // code below. The strip also stops the copy button from sitting on top
+      // of the first line of code, which it did when it floated.
       const wrap = el("div", "code-wrap");
+      const head = el("div", "code-head");
+      head.append(el("span", "code-lang", block.language || "text"));
+      head.append(copyButton(content));
+
       const pre = document.createElement("pre");
-      const code = el("code", null, content);
-      pre.append(code);
-      wrap.append(pre);
-      if (block.language) wrap.append(el("span", "code-lang", block.language));
-      wrap.append(copyButton(content));
+      pre.append(el("code", null, content));
+      wrap.append(head, pre);
       return wrap;
     }
 
@@ -269,6 +349,65 @@ function renderBlock(block) {
       return autoDir(p);
     }
   }
+}
+
+/* Items arrive flat, each carrying its own `level`. Rebuild the nesting with a
+ * stack of open lists rather than trusting the server to send a tree: a flat
+ * array cannot describe an impossible shape, so a level that jumps from 0 to 2
+ * degrades to one extra nesting instead of throwing. */
+function renderList(block) {
+  const tag = block.ordered ? "ol" : "ul";
+  const root = autoDir(el(tag, "md-list"));
+  const stack = [root];
+
+  for (const item of block.items || []) {
+    const level = Math.min(Math.max(item.level || 0, 0), 2);
+
+    while (stack.length > level + 1) stack.pop();
+    while (stack.length < level + 1) {
+      const parent = stack[stack.length - 1];
+      const nested = el(tag, "md-list");
+      // A nested list belongs inside the item above it; with no item above
+      // (a reply that opens at level 1) it hangs off the list itself, which
+      // is still valid enough to render.
+      (parent.lastElementChild || parent).append(nested);
+      stack.push(nested);
+    }
+
+    const li = document.createElement("li");
+    stack[stack.length - 1].append(fillStyled(li, item, item.content || ""));
+  }
+  return root;
+}
+
+function renderTable(block) {
+  const table = el("table", "md-table");
+
+  if (block.head && block.head.length) {
+    const row = document.createElement("tr");
+    for (const cell of block.head) {
+      row.append(autoDir(fillStyled(el("th"), cell, cell.content || "")));
+    }
+    const head = el("thead");
+    head.append(row);
+    table.append(head);
+  }
+
+  const body = el("tbody");
+  for (const cells of block.rows || []) {
+    const row = document.createElement("tr");
+    for (const cell of cells) {
+      row.append(autoDir(fillStyled(el("td"), cell, cell.content || "")));
+    }
+    body.append(row);
+  }
+  table.append(body);
+
+  // A wide table scrolls inside its own box; without this the whole message
+  // column widens and the prose around it has to be scrolled sideways too.
+  const wrap = el("div", "table-wrap");
+  wrap.append(table);
+  return wrap;
 }
 
 function copyButton(text) {
@@ -310,8 +449,9 @@ function renderMessages() {
 
 function emptyState() {
   const wrap = el("div", "empty");
-  wrap.append(el("h2", null, "Ask me something"));
-  wrap.append(el("p", null, "Your chats are saved locally and listed on the left."));
+  wrap.append(el("div", "empty-mark", "✳"));
+  wrap.append(el("h2", null, "How can I help?"));
+  wrap.append(el("p", null, "Chats are saved locally and listed on the left."));
   return wrap;
 }
 
@@ -336,25 +476,51 @@ function botTurn(message) {
   const stamp = clockTime(message.timestamp);
   if (stamp) foot.append(el("span", null, stamp));
 
-  if (message.status === "error") {
+  if (message.status === "error" || message.status === "cancelled") {
     foot.classList.add("always");
-    const retry = el("button", "retry-btn", "Try again");
+    const retry = el("button", "act-btn retry-btn", "Try again");
     retry.type = "button";
     retry.addEventListener("click", () => retryTurn(message.request_id));
     foot.append(retry);
   } else {
-    const plain = list
-      .map((b) => (b.content !== undefined ? b.content : b.text || ""))
-      .join("\n\n");
-    foot.append(copyPlainButton(plain));
+    foot.append(copyPlainButton(list.map(blockToText).join("\n\n")));
   }
 
   turn.append(foot);
   return turn;
 }
 
+/* What "Copy" puts on the clipboard for one block.
+ *
+ * The block's own `content` is a flat string -- fine for search, useless for a
+ * list or a table, where pasting "a b c" loses the shape the reader saw. So
+ * structured blocks are rebuilt here in the plain-text form of themselves. */
+function blockToText(block) {
+  switch (block.type) {
+    case "list":
+      return (block.items || [])
+        .map((item, i) => {
+          const pad = "  ".repeat(Math.min(item.level || 0, 2));
+          const marker = block.ordered ? `${i + 1}.` : "-";
+          return `${pad}${marker} ${item.content || ""}`;
+        })
+        .join("\n");
+
+    case "table": {
+      const cells = (row) => row.map((c) => c.content || "").join(" | ");
+      const lines = [];
+      if (block.head && block.head.length) lines.push(cells(block.head));
+      for (const row of block.rows || []) lines.push(cells(row));
+      return lines.join("\n");
+    }
+
+    default:
+      return block.content !== undefined ? block.content : block.text || "";
+  }
+}
+
 function copyPlainButton(text) {
-  const button = el("button", "retry-btn", "Copy");
+  const button = el("button", "act-btn", "Copy");
   button.type = "button";
   button.addEventListener("click", async () => {
     try {
@@ -369,9 +535,11 @@ function copyPlainButton(text) {
 function thinkingTurn() {
   const turn = el("div", "turn turn-bot");
   const row = el("div", "thinking");
-  row.append(el("span", "pip"), el("span", "pip"), el("span", "pip"));
-  const elapsed = el("span", "elapsed", "");
-  row.append(elapsed);
+
+  const pips = el("span", "pips");
+  pips.append(el("span", "pip"), el("span", "pip"), el("span", "pip"));
+  row.append(pips, el("span", "shimmer", "Thinking"), el("span", "elapsed", ""));
+
   turn.append(row);
   turn.dataset.thinking = "1";
   return turn;
@@ -461,6 +629,13 @@ async function openSession(sessionId) {
 
 async function startNewChat() {
   const session = await window.pywebview.api.new_session();
+  if (!session) {
+    // Reading session_id off a null answer is what used to take boot() down
+    // with it, and a dead boot is invisible: no poll loop, no status, no
+    // error -- just a window that never finishes connecting.
+    bridgeFailed(new Error("new_session returned nothing"));
+    return;
+  }
   state.currentSessionId = session.session_id;
   state.messages = [];
   $("chat-title").textContent = session.title;
@@ -503,16 +678,26 @@ promptEl.addEventListener("keydown", (event) => {
 });
 
 function setBusy(busy) {
+  // The prompt field stays locked while busy -- one request in flight at a
+  // time -- but the button itself stays enabled and turns into Stop, rather
+  // than being disabled the way it was before Stop existed.
   promptEl.disabled = busy;
-  $("send").disabled = busy;
+  $("send").textContent = busy ? "Stop" : "Send";
+  $("send").title = busy ? "Stop waiting for a reply" : "Send (Enter)";
   $("pending-note").textContent = busy ? "waiting for a reply…" : "";
   if (!busy) promptEl.focus();
 }
 
 $("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
+
+  if (state.pending) {
+    await stopPending();
+    return;
+  }
+
   const text = promptEl.value.trim();
-  if (!text || state.pending) return;
+  if (!text) return;
 
   promptEl.value = "";
   autoGrow();
@@ -530,6 +715,33 @@ $("composer").addEventListener("submit", async (event) => {
   renderMessages();
   await refreshSessions();
 });
+
+/* Stop only tells THIS app to give up waiting -- the server has no idea and
+ * keeps working the request to completion in the background. cancel()
+ * records a "cancelled" turn immediately so that if the server's real answer
+ * shows up later, poll_response() sees this request as already answered and
+ * quietly discards it instead of surprising the user with a stale reply. */
+async function stopPending() {
+  if (!state.pending) return;
+  const requestId = state.pending.requestId;
+  state.pending = null;
+  setBusy(false);
+  // The thinking bubble lives in the DOM from the last renderMessages() call
+  // while state.pending was truthy -- clearing the flag above does not, by
+  // itself, remove it. This has to run unconditionally, not only when the
+  // "Stopped." message below also gets appended, or the bubble is left
+  // on screen forever whenever cancel() returns nothing (session already
+  // answered/deleted) or the user has since switched sessions.
+  state.stickToBottom = true;
+  renderMessages();
+
+  const message = await window.pywebview.api.cancel(requestId);
+  if (message && message.session_id === state.currentSessionId) {
+    state.messages.push(message);
+    renderMessages();
+  }
+  await refreshSessions();
+}
 
 async function retryTurn(requestId) {
   if (state.pending) return;
@@ -563,6 +775,12 @@ async function poll() {
     if (state.pending && response.request_id === state.pending.requestId) {
       state.pending = null;
       setBusy(false);
+      // Must force a re-render even if this reply turns out to belong to a
+      // session that is not the one currently open (next check below): the
+      // thinking bubble is rendered from the global `pending` flag, not from
+      // which session it belongs to, so clearing the flag without
+      // re-rendering leaves it stuck on screen in whatever session IS open.
+      changed = true;
     }
     // A reply can arrive for a session the user has since navigated away
     // from. It is already saved to history; just do not splice it in here.
@@ -673,6 +891,118 @@ $("mode-select").addEventListener("change", (event) => {
   rememberPick("mode", event.target.value);
 });
 
+/* ── Profiles (web mode only) ────────────────────────────── */
+
+/* Who is using this browser. The desktop window skips all of this: it has one
+ * user by definition. A browser on the LAN does not, so the first thing a new
+ * visitor sees is this picker, and every call afterwards carries the id it
+ * returns. Each profile is a separate history on the server -- see
+ * app/profiles.py. */
+
+function rememberProfile(id, name) {
+  profileId = id;
+  try {
+    localStorage.setItem("bobi-profile", id);
+    if (name) localStorage.setItem("bobi-profile-name", name);
+  } catch (e) { /* see the read at the top of this file */ }
+  showProfileName(name);
+}
+
+function forgetProfile() {
+  profileId = null;
+  try {
+    localStorage.removeItem("bobi-profile");
+    localStorage.removeItem("bobi-profile-name");
+  } catch (e) { /* see above */ }
+}
+
+function showProfileName(name) {
+  const row = $("profile-row");
+  if (!REMOTE) return;            // the desktop window has nobody to show
+  row.classList.remove("hidden");
+  let stored = name;
+  if (!stored) {
+    try {
+      stored = localStorage.getItem("bobi-profile-name");
+    } catch (e) { /* see above */ }
+  }
+  $("profile-name").textContent = stored || "profile";
+}
+
+/* Resolve to the chosen profile id, showing the picker for as long as it
+ * takes. Boot waits on this: with no profile there is nothing to load, and
+ * every API call would come back 409 anyway. */
+function chooseProfile() {
+  return new Promise((resolve) => {
+    openProfilePicker(resolve);
+  });
+}
+
+async function openProfilePicker(onPicked) {
+  const modal = $("profile-modal");
+  const list = $("profile-list");
+  modal.classList.remove("hidden");
+  list.replaceChildren(el("div", "profile-empty", "Loading…"));
+
+  const profiles = (await window.pywebview.api.list_profiles()) || [];
+  list.replaceChildren();
+
+  if (!profiles.length) {
+    list.append(el("div", "profile-empty", "No profiles yet — create the first one."));
+  }
+
+  for (const profile of profiles) {
+    const row = el("button", "profile-row-btn");
+    row.type = "button";
+    row.append(autoDir(el("span", "profile-row-name", profile.name)));
+    const count = profile.session_count;
+    row.append(el("span", "profile-row-meta",
+                  count ? `${count} chat${count === 1 ? "" : "s"}` : "empty"));
+    row.addEventListener("click", () => {
+      rememberProfile(profile.id, profile.name);
+      closeProfilePicker(onPicked);
+    });
+    list.append(row);
+  }
+
+  const input = $("profile-new");
+  input.value = "";
+
+  const create = async () => {
+    const name = input.value.trim();
+    if (!name) { input.focus(); return; }
+    const created = await window.pywebview.api.create_profile(name);
+    if (!created) return;
+    rememberProfile(created.id, created.name);
+    closeProfilePicker(onPicked);
+  };
+
+  // Replaced rather than added to: the picker can be opened more than once
+  // per page (switching profiles, or a 409), and stacking listeners would
+  // create the profile once per time it had ever been opened.
+  $("profile-create").onclick = create;
+  input.onkeydown = (event) => {
+    if (event.key === "Enter") { event.preventDefault(); create(); }
+  };
+
+  setTimeout(() => input.focus(), 0);
+}
+
+function closeProfilePicker(onPicked) {
+  $("profile-modal").classList.add("hidden");
+  if (onPicked) onPicked(profileId);
+}
+
+/* Switching profiles reloads the page rather than surgically resetting the
+ * transcript, pickers, pending request and meter by hand. It is one line
+ * instead of five things to keep in step, and it is what the user expects
+ * from "log in as someone else". */
+async function switchProfile() {
+  forgetProfile();
+  await chooseProfile();
+  location.reload();
+}
+
 /* ── Shortcuts ───────────────────────────────────────────── */
 
 document.addEventListener("keydown", (event) => {
@@ -692,19 +1022,73 @@ document.addEventListener("keydown", (event) => {
 
 async function boot() {
   initTheme();
-  await refreshSessions();
 
-  if (state.sessions.length) await openSession(state.sessions[0].session_id);
-  else await startNewChat();
+  // Before anything is loaded, settle whose history we are loading. Without a
+  // profile every call comes back 409, so there is nothing to start.
+  if (REMOTE) {
+    if (!profileId) await chooseProfile();
+    else showProfileName();
+    $("profile-switch").addEventListener("click", switchProfile);
+  }
 
-  await pollStatus();
+  // The poll loops start FIRST. They used to start last, after the session
+  // load below -- so anything that threw on the way (a bridge that answers
+  // null, a corrupt history file) took the loops down with it, and the window
+  // sat there with a dead status line and no explanation.
   setInterval(poll, POLL_MS);
   setInterval(pollStatus, STATUS_MS);
   setInterval(tickElapsed, 1000);
+
+  try {
+    await refreshSessions();
+    if (state.sessions.length) await openSession(state.sessions[0].session_id);
+    else await startNewChat();
+  } catch (e) {
+    bridgeFailed(e);
+  }
+
+  await pollStatus();
   promptEl.focus();
 }
 
-// pywebview injects the bridge asynchronously; calling the API before this
-// event fires is the classic way to get "api is undefined" on startup.
-if (window.pywebview && window.pywebview.api) boot();
-else window.addEventListener("pywebviewready", boot);
+/* The UI cannot talk to Python at all. Say so in the status line: its initial
+ * "connecting…" is a lie once we have tried and failed, and a frozen label is
+ * the least debuggable thing this window can show. */
+function bridgeFailed(error) {
+  $("status-dot").className = "dot dot-offline";
+  $("status-text").textContent = REMOTE ? "no connection to BOBI" : "app bridge failed";
+  console.error("BOBI: bridge unavailable", error);
+}
+
+/* Inside the app the bridge is injected asynchronously and announced with
+ * `pywebviewready`; calling the API before that fires is the classic way to
+ * get "api is undefined" on startup. In a browser tab the shim at the top of
+ * this file is already in place and there is nothing to wait for. */
+let booted = false;
+function bootOnce() {
+  if (booted) return;
+  booted = true;
+  boot();
+}
+
+if (window.pywebview && window.pywebview.api) {
+  bootOnce();
+} else {
+  window.addEventListener("pywebviewready", bootOnce);
+
+  // Belt and braces. If pywebviewready fired before this script was parsed,
+  // the listener above would wait for an event that has already come and
+  // gone, and the window would hang on "connecting…" forever -- which is
+  // exactly the failure this whole block exists to make impossible.
+  const waited = setInterval(() => {
+    if (window.pywebview && window.pywebview.api) {
+      clearInterval(waited);
+      bootOnce();
+    }
+  }, 100);
+
+  setTimeout(() => {
+    clearInterval(waited);
+    if (!booted) bridgeFailed(new Error("no bridge after 10s"));
+  }, 10000);
+}

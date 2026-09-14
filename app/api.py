@@ -17,8 +17,14 @@ sys.path.insert(
 )
 from queue_io import atomic_write_json, list_json, read_json
 
-# A heartbeat older than this means the server is gone, not just busy.
-HEARTBEAT_STALE_AFTER = 10.0
+# How recently the server must have looked alive for the app to call it online,
+# and how long a previously-good server keeps that status once its heartbeat
+# goes quiet. One number, used for both halves of the same question.
+#
+# The server stamps every 2s (HEARTBEAT_INTERVAL in server/main.py), so this is
+# seven missed beats. Anything tighter turns a GC pause or a slow disk into a
+# "server offline" flicker while a request is still perfectly in flight.
+HEARTBEAT_GOOD_WITHIN = 15.0
 
 # How long to wait for a response before telling the user it is not coming.
 # Must exceed the server's own read timeout plus its retries, or we would give
@@ -54,6 +60,10 @@ class Api:
 
         # request_id -> the monotonic time we sent it, so we can time out.
         self._pending = {}
+
+        # Heartbeat tracking; see get_status().
+        self._last_good_at = None    # monotonic time the server last looked alive
+        self._seen_mtime = None      # the status file's mtime as of our last read
         self._current_session_id = None
         self._sessions = {}
         os.makedirs(history_dir, exist_ok=True)
@@ -155,17 +165,29 @@ class Api:
 
         Without this the app looks identical whether the server is down or the
         model is just slow -- the user waits forever with no way to tell.
+
+        Online is deliberately *sticky*. A single late heartbeat is not
+        evidence of anything: the server stamps every two seconds, and a
+        momentary stall (a long LLM call, a slow disk, the OS descheduling it)
+        used to drop the dot to red mid-conversation and then put it back. So
+        the server counts as online if it looked alive at any point in the
+        last HEARTBEAT_GOOD_WITHIN seconds, and it goes offline only when it
+        says so itself, or when that window has passed with the status file
+        sitting untouched.
         """
         data = read_json(self.status_path)
         if not data:
-            return {
-                "online": False,
-                "llm": "unknown",
-                "pending": len(self._pending),
-                "models": [],
-                "default_model": "",
-                "modes": [],
-            }
+            # Never ran, or the queue folder went away. No file is the one
+            # case with no ambiguity at all, so no grace period applies.
+            self._last_good_at = None
+            self._seen_mtime = None
+            return self._offline_status()
+
+        # An explicit "I am going away" from the server beats any grace period
+        # we would otherwise extend it.
+        if data.get("status", "online") != "online":
+            self._last_good_at = None
+            return self._offline_status(data)
 
         try:
             stamped = datetime.strptime(
@@ -173,15 +195,61 @@ class Api:
             ).replace(tzinfo=timezone.utc)
             age = (datetime.now(timezone.utc) - stamped).total_seconds()
         except ValueError:
+            # A stamp we cannot read is not a stamp. Fall through to the mtime,
+            # which does not depend on the two machines agreeing about time.
             age = float("inf")
 
+        # Size as well as mtime: two heartbeats written inside the same clock
+        # tick can carry the identical timestamp, and on Windows that tick is
+        # tens of milliseconds wide.
+        try:
+            stat = os.stat(self.status_path)
+            mtime = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            mtime = None
+
+        # A file that changed since we last looked is a live server whatever
+        # its own timestamp claims -- clocks drift, and a client on another
+        # machine can read a heartbeat as "stale" the moment it is written.
+        # The first sighting cannot count: the leftover file of a server that
+        # died an hour ago is also "new to us".
+        touched = self._seen_mtime is not None and mtime != self._seen_mtime
+        self._seen_mtime = mtime
+
+        now = time.monotonic()
+        if age <= HEARTBEAT_GOOD_WITHIN or touched:
+            self._last_good_at = now
+            online = True
+        else:
+            online = (
+                self._last_good_at is not None
+                and now - self._last_good_at <= HEARTBEAT_GOOD_WITHIN
+            )
+
         return {
-            "online": age <= HEARTBEAT_STALE_AFTER,
+            "online": online,
             "llm": data.get("llm", "unknown"),
             "pending": len(self._pending),
             # The model and mode lists live in the server's config; the app
             # only mirrors what the heartbeat advertises, so the pickers can
             # never offer something the server would reject.
+            "models": data.get("models") or [],
+            "default_model": data.get("default_model", ""),
+            "modes": data.get("modes") or [],
+        }
+
+    def _offline_status(self, data=None):
+        """The shape get_status() returns when nothing is answering.
+
+        Still carries whatever the last heartbeat advertised: the model and
+        mode pickers should keep their options while the server is away rather
+        than emptying out and losing the user's selection.
+        """
+        data = data or {}
+        return {
+            "online": False,
+            "llm": data.get("llm", "unknown"),
+            "pending": len(self._pending),
             "models": data.get("models") or [],
             "default_model": data.get("default_model", ""),
             "modes": data.get("modes") or [],
@@ -279,6 +347,45 @@ class Api:
         ]
         self._save_session(session["session_id"])
         return self.send_prompt(prompt, model, mode)
+
+    def cancel(self, request_id):
+        """Stop waiting on a request.
+
+        This does not stop the server from finishing it -- the server has no
+        way to know a client gave up, and nothing here tells it to. It only
+        stops *this app* from waiting: the pending entry is dropped, and a
+        "cancelled" turn is recorded immediately so that when the server's
+        answer eventually does show up in poll_response(), _is_unanswered()
+        sees this request as already answered and discards it instead of
+        surprising the user with a reply to something they stopped.
+        """
+        self._pending.pop(request_id, None)
+
+        session_id = self._session_for_request(request_id)
+        session = self._sessions.get(session_id) if session_id else None
+        if not session:
+            return None
+
+        already = any(
+            m["role"] == "bot" and m.get("request_id") == request_id
+            for m in session["messages"]
+        )
+        if already:
+            return None
+
+        now = self._now()
+        message = {
+            "role": "bot",
+            "blocks": [{"type": "box", "content": "Stopped.", "style": "info"}],
+            "status": "cancelled",
+            "usage": {},
+            "request_id": request_id,
+            "timestamp": now,
+        }
+        session["messages"].append(message)
+        session["updated_at"] = now
+        self._save_session(session_id)
+        return {**message, "session_id": session_id}
 
     def _record_reply(self, response):
         session = self._sessions.get(response.get("session_id"))

@@ -137,7 +137,11 @@ queue, and it would let the front end dictate the model's context window.
 
 ## Identity
 
-- `client_id` — per app **install folder**, generated once into `app/config.json`
+- `client_id` — per app **install folder** in app mode, generated once into
+  `app/config.json`. In web mode it is the **profile id** instead: each profile
+  is a separate client with its own history folder, and the routing rules below
+  are exactly what keeps two people's replies apart. Nothing in this contract
+  had to change to support them — a profile is just another client.
 - `session_id` — per conversation
 - `request_id` — per turn
 
@@ -162,9 +166,26 @@ already polls this one, and a list the server publishes cannot drift from the
 config it validates incoming requests against. The app mirrors these lists and
 never hard-codes its own, so it can only ever offer choices the server accepts.
 
-The app treats a heartbeat older than 10 seconds as offline: the file existing
-is not evidence that anything is running, because a killed server leaves its
-last heartbeat behind.
+The app calls the server **online if it looked alive within the last 15
+seconds** (`HEARTBEAT_GOOD_WITHIN` in `app/api.py`), and goes offline only when
+
+1. there is no status file at all, or
+2. the file's own `status` is not `"online"` — an explicit goodbye beats any
+   grace period, or
+3. that window has passed *and* the file has not changed since.
+
+Three deliberate properties:
+
+- **Online is sticky.** The server stamps every two seconds, so a single late
+  beat is not evidence of anything. Before the grace window, a long LLM call or
+  a busy disk would flip the dot to red mid-conversation and then flip it back.
+- **A changing file counts as alive whatever its timestamp says.** Two machines
+  rarely agree about the clock, and a browser on a phone can read a heartbeat
+  written this second as minutes old. The mtime does not depend on that
+  agreement.
+- **The first sighting of a file never grants life.** A killed server leaves its
+  last heartbeat behind, and that file is also "new to us" the first time we
+  look; only a file seen to *change* is a running server.
 
 ## Timeouts
 

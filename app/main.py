@@ -8,7 +8,17 @@ from datetime import datetime, timezone
 
 import webview
 
+import profiles as profiles_module
+import remote_server
 from api import Api
+
+# The two ways this executable can run, chosen by "mode" in config.json.
+#
+# They are exclusive on purpose. Running both at once means two servers
+# fighting over one port whenever a second copy starts, and a desktop window
+# quietly serving the LAN is not something anyone should get by accident.
+MODE_APP = "app"   # a desktop window on this PC, talking over the js_api bridge
+MODE_WEB = "web"   # an HTTP server on host:port, no window, profiles enabled
 
 
 def _exe_dir():
@@ -118,6 +128,14 @@ def load_config():
 
     config.setdefault("request_timeout_seconds", 180)
 
+    mode = (config.get("mode") or MODE_APP).strip().lower()
+    if mode not in (MODE_APP, MODE_WEB):
+        _fatal(
+            f"Error: 'mode' must be \"{MODE_APP}\" or \"{MODE_WEB}\" in "
+            f"config.json, not {mode!r}"
+        )
+    config["mode"] = mode
+
     if not raw_config.get("client_id", "").strip():
         client_id = str(uuid.uuid4())
         config["client_id"] = client_id
@@ -129,8 +147,8 @@ def load_config():
     return config
 
 
-def main():
-    config = load_config()
+def run_app_mode(config, web_dir):
+    """A desktop window on this machine. One user, one history, no server."""
     api = Api(
         config["requests_dir"],
         config["responses_dir"],
@@ -139,7 +157,7 @@ def main():
         request_timeout=config["request_timeout_seconds"],
         log=log_line,
     )
-    web_dir = os.path.join(_bundle_dir(), "web")
+
     webview.create_window(
         "BOBI",
         url=os.path.join(web_dir, "index.html"),
@@ -148,8 +166,57 @@ def main():
         height=760,
         min_size=(720, 520),
         background_color="#111318",
+        # pywebview defaults this to False. Without it the window renders
+        # normally but no click-drag selection or Ctrl+C ever works on any
+        # text in it -- there is no CSS or JS involved, this is the one flag.
+        text_select=True,
     )
     webview.start(debug=False)
+
+
+def run_web_mode(config, web_dir):
+    """An HTTP server for browsers on the network. Many users, one per profile.
+
+    No window is opened: this is a background service, and the console it
+    prints to is the only thing it owns.
+    """
+    registry = profiles_module.Profiles(
+        config["history_dir"],
+        make_api=profiles_module.api_factory(
+            config["requests_dir"],
+            config["responses_dir"],
+            config["history_dir"],
+            config["request_timeout_seconds"],
+            log_line,
+        ),
+        log=log_line,
+    )
+
+    try:
+        server, host, port = remote_server.create(config, registry, web_dir, log_line)
+    except OSError as exc:
+        # Almost always "port already in use" -- a second copy of BOBI, or
+        # something else on 8765. Worth saying plainly; the traceback is not.
+        _fatal(f"Error: could not bind {config.get('web', {})} -- {exc}")
+
+    banner = f"BOBI web mode: http://{host}:{port}/"
+    if host in ("0.0.0.0", "::"):
+        banner += "  (reachable from other devices on this network)"
+    print(banner)
+    print("Press Ctrl+C to stop.")
+    log_line(banner)
+
+    remote_server.serve_forever(server, log_line)
+
+
+def main():
+    config = load_config()
+    web_dir = os.path.join(_bundle_dir(), "web")
+
+    if config["mode"] == MODE_WEB:
+        run_web_mode(config, web_dir)
+    else:
+        run_app_mode(config, web_dir)
 
 
 if __name__ == "__main__":
