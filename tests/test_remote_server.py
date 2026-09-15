@@ -22,6 +22,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 import profiles as profiles_module
 import remote_server
 
+# The real app/web/, as opposed to the throwaway fixture directory each
+# test serves from. Used by the tests that assert on what actually ships.
+REAL_WEB_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "app", "web"
+)
+
 
 class RemoteServerTestCase(unittest.TestCase):
     def setUp(self):
@@ -166,6 +172,32 @@ class TestTransportMarker(RemoteServerTestCase):
         # bridge, and every call would then wait for one that never arrives.
         status, body = self.get("/transport.js")
         self.assertNotIn(b"false", body)
+
+    def test_the_marker_stamps_web_mode_on_the_document(self):
+        # CSS cannot read window.BOBI_REMOTE, and web mode renders at 110%.
+        # The stamp rides on the same generated file so the two answers can
+        # never disagree about which transport served the page.
+        status, body = self.get("/transport.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b'dataset.transport = "web"', body)
+
+    def test_the_stamp_is_set_before_app_js_runs(self):
+        # index.html loads transport.js first on purpose. If the stamp moved
+        # into app.js it would land a script later, after the shell has
+        # already been painted at 100%.
+        with open(os.path.join(REAL_WEB_DIR, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        # The script TAGS, not the first mention: the comment above them
+        # names app.js first, which is not what is being asserted.
+        self.assertLess(
+            page.index('src="transport.js"'), page.index('src="app.js"')
+        )
+
+    def test_the_file_on_disk_stamps_the_window_instead(self):
+        with open(os.path.join(REAL_WEB_DIR, "transport.js"), encoding="utf-8") as f:
+            shipped = f.read()
+        self.assertIn('dataset.transport = "window"', shipped)
+        self.assertNotIn('"web"', shipped)
 
     def test_the_marker_is_javascript(self):
         with urllib.request.urlopen(f"{self.base}/transport.js", timeout=5) as resp:

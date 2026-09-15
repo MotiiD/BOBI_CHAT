@@ -100,7 +100,14 @@ def _make_handler(profiles, web_dir, log):
             # pywebview's own file server. Anyone reaching this server is by
             # definition a browser on the network. See app/web/transport.js.
             if path == "/transport.js":
-                body = b"window.BOBI_REMOTE = true;\n"
+                # The generated opposite of the copy on disk. It carries
+                # the data-transport stamp too: CSS cannot read
+                # window.BOBI_REMOTE, and web mode renders at 110%.
+                # See app/web/transport.js.
+                body = (
+                    b"window.BOBI_REMOTE = true;\n"
+                    b'document.documentElement.dataset.transport = "web";\n'
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", _CONTENT_TYPES[".js"])
                 self.send_header("Content-Length", str(len(body)))

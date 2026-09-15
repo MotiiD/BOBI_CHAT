@@ -12,7 +12,7 @@ states what "done" means and how to prove it.
 ## 0. Orientation — do this first, it is 15 minutes
 
 ```
-python -m unittest discover -s tests      # 271 tests, must be green before you touch anything
+python -m unittest discover -s tests      # 274 tests, must be green before you touch anything
 python server/main.py                     # terminal 1
 python app/main.py                        # terminal 2  (needs: pip install pywebview)
 ```
@@ -48,7 +48,7 @@ Breaking one of these produces a bug that surfaces far from its cause.
 | A failed LLM call is never stored as an assistant turn | It gets replayed to the model on every later turn as though it said it |
 | `textContent`, never `innerHTML` | Block content is model output |
 | History never crosses the queue | The server owns context window 2; the app must not get a vote |
-| `app.js` reads its transport from **`window.BOBI_REMOTE`, set by `transport.js`** — never inferred | Both inferences that were tried are wrong inside the app: `window.pywebview` does not exist at parse time, and `location.protocol` is `http:`, not `file:`, because pywebview serves a local path from its own BottleServer. See Task 12 |
+| `app.js` reads its transport from **`window.BOBI_REMOTE`, set by `transport.js`** — never inferred, and CSS reads the `data-transport` stamp the same file sets | Both inferences that were tried are wrong inside the app: `window.pywebview` does not exist at parse time, and `location.protocol` is `http:`, not `file:`, because pywebview serves a local path from its own BottleServer. See Task 12 |
 | A profile's id **is** the `client_id` it sends | That is the entire isolation mechanism in web mode; the queue's existing routing does the rest |
 | Profiles belong to web mode. **The window never creates, lists, or shows one** | The window is single-user by definition; anything profile-shaped in `app.js` must stay behind `REMOTE` |
 | Both themes stack surfaces in the same order (sidebar below the page, raised above, code below) | A theme that inverts one turns its own cards into holes — see Task 10 |
@@ -386,6 +386,13 @@ wrong answer across the two roles. A marker served by whoever is actually
 serving the page cannot be fooled by either inference that failed before.
 `app.js` now reads `const REMOTE = window.BOBI_REMOTE === true`.
 
+The same file also stamps the answer on `<html>` as `data-transport`, because
+CSS has to know it too and cannot read a JS variable — web mode renders at
+110% (`--zoom` in `style.css`). It is stamped there rather than in `app.js` so
+it lands one script earlier, before the shell is painted at 100% and rescaled.
+Both halves of the answer ride on the one generated file, so they cannot
+disagree about which transport served the page.
+
 **Verified against the real window**, not a simulation of one — every check
 before this one had been a hand-built stand-in for pywebview, which is exactly
 the gap both bugs lived in:
@@ -432,7 +439,7 @@ window shows no profile picker and a working "connected" status.
 - [ ] Task 3 — real summarization on eviction.
 - [ ] Task 5 — cap prompt length.
 - [ ] Task 7 — sweep responses for dead clients *(optional)*.
-- [x] `python -m unittest discover -s tests` green (271 tests).
+- [x] `python -m unittest discover -s tests` green (274 tests).
 - [x] Web mode driven for real: two profiles, separate histories, separate
       `client_id`s in the queue, neither seeing the other's chats.
 - [x] Two terminals, real model, a multi-turn conversation that demonstrably

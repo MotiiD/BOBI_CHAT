@@ -152,6 +152,12 @@ of its logic.
 - Dark and light themes, remembered between launches. The sidebar wordmark
   ships in two versions and swaps with the theme — white artwork on the dark
   sidebar, black on the light one.
+- **Web mode renders at 110%** by default. A browser on the network is usually
+  further from the reader than the desktop window is — a phone at arm’s
+  length, a laptop across the room — and the type sizes were chosen for a
+  window you are sitting at. The desktop window is unchanged at 100%. It is a
+  CSS `zoom`, so the layout scales rather than a finished layout being
+  stretched, and the viewer can still zoom on top of it in the browser.
 - Auto-growing composer; Enter sends, Shift+Enter adds a line.
 - Ctrl+N for a new chat, Ctrl+K to focus search.
 - Scroll-to-bottom hint that appears only when you have scrolled away, and
@@ -340,7 +346,7 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-271 tests, standard library only, no network access required.
+274 tests, standard library only, no network access required.
 
 | File | Covers |
 |---|---|

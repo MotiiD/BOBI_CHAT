@@ -18,5 +18,11 @@
  * Both of those shipped, and both failed silently in opposite directions. A
  * marker served by whoever is actually serving the page cannot be fooled by
  * either.
+ *
+ * The same answer is also stamped on <html> as data-transport, because CSS
+ * needs it too and cannot read a JS variable -- web mode renders at 110%.
+ * It is set HERE rather than in app.js so it lands one script earlier, before
+ * the first paint of anything with content in it.
  */
 window.BOBI_REMOTE = false;
+document.documentElement.dataset.transport = "window";

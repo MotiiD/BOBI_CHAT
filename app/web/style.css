@@ -13,7 +13,32 @@
      an answer and the box it was typed into line up on the same two edges. */
   --col: 740px;
   --reading: 15px;
+
+  /* Rendered scale. The desktop window sits at 1; web mode overrides it
+     below. Anything sized against the viewport has to divide by this, so it
+     is a variable rather than a number written into the zoom rule. */
+  --zoom: 1;
+  --side-w: 264px;
 }
+
+/* Web mode renders at 110%.
+ *
+ * A browser on the LAN is usually further from the reader than the desktop
+ * window is -- a phone held at arm's length, a laptop across the room -- and
+ * the type sizes here were chosen for a window you are sitting at.
+ *
+ * `zoom` and not `transform: scale()`: zoom scales the LAYOUT, so lines still
+ * wrap where they should and the sidebar keeps its proportion of the screen.
+ * A transform would scale the painted result of a layout still measured at
+ * 100%, leaving the page the wrong size inside the viewport.
+ *
+ * The stamp comes from transport.js, which is the only thing that knows which
+ * transport served the page -- never inferred here. See app/web/transport.js. */
+:root[data-transport="web"] {
+  --zoom: 1.1;
+}
+
+body { zoom: var(--zoom); }
 
 /* color-scheme is what tells the browser to paint NATIVE widgets dark -- the
    <select> popup, its hover highlight, and the scrollbars. Without it the
@@ -106,13 +131,17 @@ html, body {
   background: var(--bg);
 }
 
-#app { display: flex; height: 100vh; overflow: hidden; }
+/* Divided by the zoom, because a viewport unit is NOT scaled by it: 100vh
+   inside a 1.1 zoom paints 110% of the screen and the composer falls off the
+   bottom behind a scrollbar. Measured in Edge, which is what web mode is
+   opened in most often. */
+#app { display: flex; height: calc(100vh / var(--zoom)); overflow: hidden; }
 
 /* ── Sidebar ───────────────────────────────────────────────── */
 
 #sidebar {
-  width: 264px;
-  flex: 0 0 264px;
+  width: var(--side-w);
+  flex: 0 0 var(--side-w);
   display: flex;
   flex-direction: column;
   background: var(--bg-side);
@@ -1027,6 +1056,13 @@ ul.md-list ul.md-list ul.md-list { list-style: square; }
 ::-webkit-scrollbar-thumb:hover { background: var(--text-faint); }
 ::-webkit-scrollbar-track { background: transparent; }
 
+/* The sidebar narrows once it would take too much of a small screen. The
+   threshold is about the width the CONTENT has, so the zoomed case needs its
+   own: at 110% a 780px viewport only has 709px of room, and the base query
+   would not have fired yet. 720 x 1.1 = 792. */
 @media (max-width: 720px) {
-  #sidebar { width: 200px; flex-basis: 200px; }
+  :root { --side-w: 200px; }
+}
+@media (max-width: 792px) {
+  :root[data-transport="web"] { --side-w: 200px; }
 }
