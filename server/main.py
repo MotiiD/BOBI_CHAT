@@ -260,7 +260,16 @@ def handle_request(request, store, client, config=None):
         ]
         model = resolve_model(config, request.get("model"))
 
-    store.append(context, "user", request["prompt"])  # append() compacts
+    # An edited turn replaces the one it was edited from. Everything that grew
+    # out of the old wording -- the answer it drew and every exchange after it
+    # -- comes out of context window 2 first, so the model answers the new
+    # question without still remembering the old one. A turn already evicted
+    # into the summary is simply not found, and nothing needs dropping.
+    store.truncate_from(context, request.get("edit_of"))
+
+    store.append(
+        context, "user", request["prompt"], request.get("request_id")
+    )  # append() compacts
 
     try:
         answer = call_llm(store.to_llm_messages(context), client, model)
@@ -286,7 +295,7 @@ def handle_request(request, store, client, config=None):
             "usage": _usage(store, context),
         }
 
-    store.append(context, "assistant", answer)
+    store.append(context, "assistant", answer, request.get("request_id"))
     store.save(context)
     return {
         "status": "ok",

@@ -1,4 +1,4 @@
-"""Tests for the app/web mode split in app/main.py.
+"""Tests for the `web_mode` split in app/main.py.
 
 main.py is the one file that decides whether this process becomes a desktop
 window or a server, and it was previously untested because importing it pulls
@@ -98,31 +98,40 @@ class ModeTestCase(unittest.TestCase):
 
 
 class TestModeParsing(ModeTestCase):
-    def test_app_is_the_default(self):
+    def test_the_window_is_the_default(self):
+        # An absent key must never mean "serve the network".
         self.write_config()
-        self.assertEqual(main.load_config()["mode"], main.MODE_APP)
+        self.assertIs(main.load_config()["web_mode"], False)
 
-    def test_mode_is_case_and_space_insensitive(self):
-        self.write_config(mode="  WEB  ")
-        self.assertEqual(main.load_config()["mode"], main.MODE_WEB)
+    def test_web_mode_true_is_read(self):
+        self.write_config(web_mode=True)
+        self.assertIs(main.load_config()["web_mode"], True)
 
-    def test_an_unknown_mode_is_fatal(self):
-        # Better a clear message than silently falling back and leaving someone
-        # wondering why their server never came up.
-        self.write_config(mode="server")
+    def test_a_non_boolean_is_fatal(self):
+        # The dangerous one: the string "false" is truthy in Python, so a pair
+        # of quotes would quietly start serving the LAN.
+        for value in ("false", "true", 1, None, "yes"):
+            self.write_config(web_mode=value)
+            with self.assertRaises(SystemExit, msg=repr(value)):
+                main.load_config()
+
+    def test_the_old_mode_key_is_fatal_rather_than_ignored(self):
+        # "mode": "web" in an un-migrated config would otherwise read as
+        # "web_mode absent, so False" and start the wrong half in silence.
+        self.write_config(mode="web")
         with self.assertRaises(SystemExit):
             main.load_config()
 
 
 class TestAppMode(ModeTestCase):
     def test_app_mode_opens_a_window(self):
-        self.write_config(mode="app")
+        self.write_config(web_mode=False)
         main.main()
         self.assertEqual(len(fake_webview.windows), 1)
         self.assertTrue(fake_webview.started)
 
     def test_the_window_is_wired_to_the_bridge_and_the_bundled_page(self):
-        self.write_config(mode="app")
+        self.write_config(web_mode=False)
         main.main()
         window = fake_webview.windows[0]
         self.assertTrue(window["url"].endswith(os.path.join("web", "index.html")))
@@ -134,7 +143,7 @@ class TestAppMode(ModeTestCase):
     def test_app_mode_starts_no_server(self):
         # The whole point of the split: a desktop window must not quietly be
         # serving the network as well.
-        self.write_config(mode="app")
+        self.write_config(web_mode=False)
         created = []
         real_create = main.remote_server.create
         main.remote_server.create = lambda *a, **kw: created.append(a)
@@ -143,6 +152,70 @@ class TestAppMode(ModeTestCase):
         finally:
             main.remote_server.create = real_create
         self.assertEqual(created, [])
+
+
+class TestTheTwoHistoriesCoexist(ModeTestCase):
+    """Profiles belong to web mode; app mode reads the history folder itself.
+
+    Both live under the same `history/` tree, so this pins that neither can
+    see the other: `profiles.json` and the per-profile subfolders must be
+    invisible to the window, and the window's own transcripts must not show up
+    inside anybody's profile.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.history = os.path.join(self.tmpdir, "history")
+        os.makedirs(self.history, exist_ok=True)
+
+    def app_api(self):
+        self.write_config(web_mode=False)
+        main.main()
+        return fake_webview.windows[0]["js_api"]
+
+    def test_the_window_loads_its_own_transcripts_from_the_history_folder(self):
+        api = self.app_api()
+        api.new_session()
+        api.send_prompt("a question asked at the desk")
+
+        # A second launch from the same folder: the chat is still there.
+        fake_webview.windows.clear()
+        self.assertEqual(
+            [s["title"] for s in self.app_api().get_sessions()],
+            ["a question asked at the desk"],
+        )
+
+    def test_a_profile_registry_in_the_same_folder_is_invisible_to_the_window(self):
+        import profiles as profiles_module
+
+        registry = profiles_module.Profiles(
+            self.history,
+            make_api=profiles_module.api_factory(
+                self.requests_dir, self.responses_dir, self.history, 180, None
+            ),
+        )
+        profile = registry.create("Someone Else")["id"]
+        registry.api_for(profile).send_prompt("a question asked from a phone")
+
+        # profiles.json sits in the history root beside the window's own
+        # session files, and is not one of them.
+        self.assertTrue(os.path.isfile(os.path.join(self.history, "profiles.json")))
+        self.assertEqual(self.app_api().get_sessions(), [])
+
+    def test_the_windows_chats_do_not_appear_inside_a_profile(self):
+        import profiles as profiles_module
+
+        api = self.app_api()
+        api.send_prompt("desk chat")
+
+        registry = profiles_module.Profiles(
+            self.history,
+            make_api=profiles_module.api_factory(
+                self.requests_dir, self.responses_dir, self.history, 180, None
+            ),
+        )
+        profile = registry.create("Someone Else")["id"]
+        self.assertEqual(registry.api_for(profile).get_sessions(), [])
 
 
 class TestWebMode(ModeTestCase):
@@ -163,7 +236,7 @@ class TestWebMode(ModeTestCase):
         return served
 
     def test_web_mode_serves_and_opens_no_window(self):
-        self.write_config(mode="web")
+        self.write_config(web_mode=True)
         served = self.run_web()
         self.assertEqual(served["host"], "127.0.0.1")
         self.assertGreater(served["port"], 0)
@@ -171,11 +244,11 @@ class TestWebMode(ModeTestCase):
         self.assertFalse(fake_webview.started)
 
     def test_web_mode_binds_the_configured_host(self):
-        self.write_config(mode="web", web={"host": "127.0.0.1", "port": 0})
+        self.write_config(web_mode=True, web={"host": "127.0.0.1", "port": 0})
         self.assertEqual(self.run_web()["host"], "127.0.0.1")
 
     def test_web_mode_builds_a_profile_registry_over_the_history_folder(self):
-        self.write_config(mode="web")
+        self.write_config(web_mode=True)
         self.run_web()
         # Created lazily, but the folder the registry owns must exist by now.
         self.assertTrue(os.path.isdir(os.path.join(self.tmpdir, "history")))

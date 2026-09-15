@@ -138,6 +138,46 @@ class TestStaticFiles(RemoteServerTestCase):
         self.assertEqual(status, 200)
 
 
+class TestTransportMarker(RemoteServerTestCase):
+    """How the front end knows which transport is serving it.
+
+    Both inferences that were tried instead failed silently: looking for
+    `window.pywebview` (absent at parse time inside the app) and looking at
+    `location.protocol` (pywebview serves local files over http:// from its
+    own BottleServer, so the desktop window is not on file:// either). The
+    marker is served by whoever is actually serving the page, so neither
+    mistake is reachable.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.serve()
+        # What the desktop window would load: the real file, straight off disk.
+        with open(os.path.join(self.web_dir, "transport.js"), "w") as f:
+            f.write("window.BOBI_REMOTE = false;\n")
+
+    def test_this_server_answers_true(self):
+        status, body = self.get("/transport.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"window.BOBI_REMOTE = true", body)
+
+    def test_the_file_on_disk_is_never_served_by_this_server(self):
+        # Serving the on-disk copy would tell a browser it has a native
+        # bridge, and every call would then wait for one that never arrives.
+        status, body = self.get("/transport.js")
+        self.assertNotIn(b"false", body)
+
+    def test_the_marker_is_javascript(self):
+        with urllib.request.urlopen(f"{self.base}/transport.js", timeout=5) as resp:
+            self.assertIn("javascript", resp.headers["Content-Type"])
+
+    def test_the_marker_is_not_cached(self):
+        # A stale `false` cached in a browser would leave the tab talking to a
+        # bridge it does not have.
+        with urllib.request.urlopen(f"{self.base}/transport.js", timeout=5) as resp:
+            self.assertEqual(resp.headers["Cache-Control"], "no-store")
+
+
 class TestApiDispatch(RemoteServerTestCase):
     def setUp(self):
         super().setUp()
@@ -161,6 +201,21 @@ class TestApiDispatch(RemoteServerTestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(sent["session_id"], self.api.get_sessions()[0]["session_id"])
+
+    def test_editing_a_prompt_is_reachable_over_the_network(self):
+        # Web mode is the whole UI for anyone not sitting at the machine, so a
+        # feature missing from this allowlist simply does not exist for them.
+        sent = self.api.send_prompt("first wording")
+        status, body = self.post(
+            "/api/edit_prompt",
+            [sent["request_id"], "second wording"],
+            profile=self.profile,
+        )
+        self.assertEqual(status, 200)
+        self.assertNotEqual(body["request_id"], sent["request_id"])
+
+        messages = self.api.load_session(body["session_id"])["messages"]
+        self.assertEqual([m["text"] for m in messages], ["second wording"])
 
     def test_disallowed_method_is_refused_even_if_it_exists(self):
         # _session_for_request is a real method on Api, deliberately not on

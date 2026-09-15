@@ -31,6 +31,11 @@ INDEX_NAME = "profiles.json"
 MAX_NAME = 40
 
 
+def normalise(name):
+    """The stored form of a name: trimmed, and capped at MAX_NAME."""
+    return (name or "").strip()[:MAX_NAME]
+
+
 class Profiles:
     def __init__(self, history_root, make_api=None, log=None):
         self.history_root = history_root
@@ -83,7 +88,7 @@ class Profiles:
         return listed
 
     def create(self, name):
-        name = (name or "").strip()[:MAX_NAME]
+        name = normalise(name)
         if not name:
             return None
 

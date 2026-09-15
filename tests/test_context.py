@@ -188,6 +188,110 @@ class TestContextStore(unittest.TestCase):
         )
 
 
+class TestEditingATurn(unittest.TestCase):
+    """Rewriting an earlier question unwinds everything downstream of it.
+
+    The app calls this `edit_prompt`; the server reaches it through the
+    request's `edit_of` field. What is being tested here is the store-level
+    operation both of those end up in.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.store = ContextStore(
+            os.path.join(self.tmpdir, "context"), "System.", 8000, 1024
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir)
+
+    def _conversation(self):
+        """Three exchanges, each tagged with the request that produced it."""
+        ctx = self.store.load("sess-edit")
+        for n in (1, 2, 3):
+            self.store.append(ctx, "user", f"question {n}", f"req-{n}")
+            self.store.append(ctx, "assistant", f"answer {n}", f"req-{n}")
+        return ctx
+
+    def test_a_tagged_turn_carries_its_request_id(self):
+        ctx = self._conversation()
+        self.assertEqual(ctx["messages"][0]["request_id"], "req-1")
+
+    def test_an_untagged_turn_has_no_request_id_key(self):
+        # Nothing may be tagged with a placeholder: truncate_from() matches on
+        # equality, and a shared default would match every untagged message.
+        ctx = self.store.load("sess-plain")
+        self.store.append(ctx, "user", "hello")
+        self.assertNotIn("request_id", ctx["messages"][0])
+
+    def test_editing_drops_that_turn_and_everything_after(self):
+        ctx = self._conversation()
+        self.assertTrue(self.store.truncate_from(ctx, "req-2"))
+
+        # The first exchange survives; the second, and the third that was said
+        # after it, are gone.
+        self.assertEqual(
+            [m["content"] for m in ctx["messages"]], ["question 1", "answer 1"]
+        )
+
+    def test_editing_the_first_turn_empties_the_context(self):
+        ctx = self._conversation()
+        self.assertTrue(self.store.truncate_from(ctx, "req-1"))
+        self.assertEqual(ctx["messages"], [])
+
+    def test_the_replacement_lands_where_the_old_turn_was(self):
+        ctx = self._conversation()
+        self.store.truncate_from(ctx, "req-2")
+        self.store.append(ctx, "user", "question 2, reworded", "req-9")
+
+        self.assertEqual(
+            [m["content"] for m in ctx["messages"]],
+            ["question 1", "answer 1", "question 2, reworded"],
+        )
+        # And the model is not shown the wording that was replaced.
+        sent = [m["content"] for m in self.store.to_llm_messages(ctx)]
+        self.assertNotIn("question 2", sent)
+        self.assertNotIn("answer 2", sent)
+
+    def test_an_unknown_turn_changes_nothing(self):
+        ctx = self._conversation()
+        before = list(ctx["messages"])
+        self.assertFalse(self.store.truncate_from(ctx, "req-does-not-exist"))
+        self.assertEqual(ctx["messages"], before)
+
+    def test_no_request_id_changes_nothing(self):
+        # An ordinary turn sends "" here. It must not be read as "truncate
+        # from the first untagged message", which would wipe the context on
+        # every message of a conversation started before turns were tagged.
+        ctx = self._conversation()
+        before = list(ctx["messages"])
+        self.assertFalse(self.store.truncate_from(ctx, ""))
+        self.assertFalse(self.store.truncate_from(ctx, None))
+        self.assertEqual(ctx["messages"], before)
+
+    def test_a_turn_evicted_into_the_summary_is_not_found(self):
+        # Compaction is allowed to have thrown the edited turn away already.
+        # Nothing downstream of it is still in the window either, so there is
+        # nothing to unwind and the edit must still go through.
+        store = ContextStore(os.path.join(self.tmpdir, "tight"), "System.", 400, 50)
+        ctx = store.load("sess-tight")
+        store.append(ctx, "user", "the first question " * 80, "req-old")
+        store.append(ctx, "user", "a later question", "req-new")
+
+        self.assertFalse(
+            any(m.get("request_id") == "req-old" for m in ctx["messages"])
+        )
+        self.assertFalse(store.truncate_from(ctx, "req-old"))
+
+    def test_truncation_survives_a_restart(self):
+        ctx = self._conversation()
+        self.store.truncate_from(ctx, "req-3")
+        self.store.save(ctx)
+
+        reloaded = self.store.load("sess-edit")
+        self.assertEqual(len(reloaded["messages"]), 4)
+
+
 class TestTwoContextWindows(unittest.TestCase):
     """The whole point: the app transcript and the LLM context diverge."""
 

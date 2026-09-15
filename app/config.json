@@ -1,5 +1,5 @@
 {
-  "mode": "app",
+  "web_mode": true,
 
   "requests_dir": "../queue/requests",
   "responses_dir": "../queue/responses",
@@ -8,7 +8,7 @@
   "request_timeout_seconds": 180,
 
   "web": {
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",
     "port": 8765
   }
 }

@@ -10,21 +10,23 @@
 
 /* Which transport is this page on?
  *
- * The URL SCHEME decides it, and nothing else. The pywebview window loads
- * these files off disk (file://); the remote server (app/remote_server.py)
- * serves the very same files over HTTP to a browser tab.
+ * Whoever served the page answers, in transport.js -- loaded just before this
+ * file. Nothing here infers it, because both available inferences are wrong in
+ * a real configuration and both failed silently when tried:
  *
- * Testing `window.pywebview` here instead does not work, and the way it fails
- * is silent: pywebview injects its bridge AFTER the page's own scripts run,
- * with a wholesale `window.pywebview = {...}` assignment, and only then fires
- * `pywebviewready`. So inside the app that test always misses, the HTTP shim
- * below installs itself over a file:// page where a relative fetch has no
- * origin to resolve against, the bridge that arrives a moment later replaces
- * the shim object entirely, and the boot check at the end of this file --
- * having already seen an `api` -- never waits for the real one. The window
- * ends up with a working bridge sitting unused, no poll loop, and a status
- * line frozen on whatever index.html shipped with. */
-const REMOTE = location.protocol === "http:" || location.protocol === "https:";
+ *   - `window.pywebview` does not exist yet inside the app. The bridge is
+ *     injected AFTER page scripts run, with a wholesale assignment, and only
+ *     then is `pywebviewready` fired. The test always missed, the HTTP shim
+ *     installed itself in the desktop window, and boot died on the first null
+ *     answer with a working bridge sitting unused beside it.
+ *   - `location.protocol` is not file: in the app either. pywebview serves a
+ *     local path from its own BottleServer, so the window runs on
+ *     http://127.0.0.1:<random port>. That made the window look exactly like a
+ *     browser tab: the profile picker appeared where it has no business being,
+ *     and its Create button POSTed to a server with no such route.
+ *
+ * See transport.js for how the marker is served. */
+const REMOTE = window.BOBI_REMOTE === true;
 
 /* No native bridge will ever appear in a browser tab, so synthesize a
  * same-shaped api object that calls the same method names over HTTP. Nothing
@@ -32,8 +34,8 @@ const REMOTE = location.protocol === "http:" || location.protocol === "https:";
 if (REMOTE) {
   const REMOTE_METHODS = [
     "get_sessions", "new_session", "load_session", "rename_session",
-    "delete_session", "get_status", "send_prompt", "retry", "cancel",
-    "poll_response", "list_profiles", "create_profile",
+    "delete_session", "get_status", "send_prompt", "edit_prompt", "retry",
+    "cancel", "poll_response", "list_profiles", "create_profile",
   ];
 
   const callRemote = (method) => async (...args) => {
@@ -56,8 +58,14 @@ if (REMOTE) {
     if (response.status === 409) {
       // The profile in this browser's storage is gone (deleted, or a fresh
       // history folder). Forget it and ask again rather than looping on 409.
+      //
+      // Only ask once. The poll loop keeps calling every 100ms with no
+      // profile, so every one of those calls lands here too -- re-opening the
+      // picker each time wiped the list to "Loading…" ten times a second.
       forgetProfile();
-      openProfilePicker();
+      // Reload once picked, same as switchProfile(): the transcript on screen
+      // belongs to the profile that just vanished.
+      if (!pickerOpen) openProfilePicker(() => location.reload());
       return null;
     }
     return response.ok ? response.json() : null;
@@ -88,6 +96,8 @@ const state = {
   pending: null,       // { requestId, startedAt }
   search: "",
   renaming: null,
+  editing: null,       // request_id of the user turn open in the editor
+  editDraft: "",       // its working text; see userEditor()
   stickToBottom: true,
   model: "",           // both mirror the server's advertised lists; see
   mode: "",            // syncPickers()
@@ -148,6 +158,62 @@ $("theme-toggle").addEventListener("click", () => {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 });
 
+/* ── Confirm dialog ─────────────────────────────────── */
+
+/* Ask before something cannot be undone.
+ *
+ * This replaces window.confirm(), which was the wrong tool twice over: it
+ * blocks the webview's script thread while it is open -- freezing the poll
+ * loop, so a reply landing mid-question is not collected until the dialog is
+ * dismissed -- and an embedded webview is free to suppress it entirely, in
+ * which case confirm() returns false and the delete silently never happens.
+ *
+ * Resolves true only if the destructive button was pressed. Escape, Cancel and
+ * a click on the backdrop all resolve false, because every way OUT of a dialog
+ * like this has to mean "no". */
+function askConfirm({ title, body, confirmLabel }) {
+  const modal = $("confirm-modal");
+  const ok = $("confirm-ok");
+  const cancel = $("confirm-cancel");
+
+  $("confirm-title").textContent = title;
+  $("confirm-body").textContent = body;
+  ok.textContent = confirmLabel;
+  modal.classList.remove("hidden");
+
+  const previous = document.activeElement;
+
+  return new Promise((resolve) => {
+    const close = (answer) => {
+      modal.classList.add("hidden");
+      document.removeEventListener("keydown", onKey, true);
+      // Put focus back where it was, so the sidebar does not lose the row the
+      // user was working on and keyboard navigation carries on from there.
+      if (previous && previous.focus) previous.focus();
+      resolve(answer);
+    };
+
+    // Assigned, not added: the dialog is opened once per deletion, and
+    // stacking listeners would resolve a stale promise as many times as the
+    // dialog had ever been shown.
+    ok.onclick = () => close(true);
+    cancel.onclick = () => close(false);
+    modal.onclick = (event) => {
+      if (event.target === modal) close(false);
+    };
+
+    // Capture phase, so Escape closes the dialog instead of reaching the
+    // search field or the composer underneath it.
+    const onKey = (event) => {
+      if (event.key === "Escape") { event.preventDefault(); close(false); }
+    };
+    document.addEventListener("keydown", onKey, true);
+
+    setTimeout(() => ok.focus(), 0);
+  });
+}
+
+
 /* ── Sidebar ─────────────────────────────────────────────── */
 
 async function refreshSessions() {
@@ -204,15 +270,33 @@ function sessionRow(session) {
   });
 
   const remove = el("button", "danger", "✕");
-  remove.title = "Delete";
+  remove.title = "Delete chat";
+  remove.setAttribute("aria-label", `Delete ${session.title || "New Chat"}`);
   remove.addEventListener("click", async (event) => {
     event.stopPropagation();
-    if (!confirm(`Delete "${session.title || "New Chat"}"? This cannot be undone.`)) return;
+
+    const name = session.title || "New Chat";
+    const count = session.message_count || 0;
+    const ok = await askConfirm({
+      title: "Delete this chat?",
+      // Naming the chat and counting what is in it is the difference between
+      // a question someone can answer and a reflex they click through. The
+      // count is the part that matters: the row shows a title, not how much
+      // conversation is behind it.
+      body:
+        `"${name}" and its ${count} message${count === 1 ? "" : "s"} ` +
+        `will be deleted from this device. This cannot be undone.`,
+      confirmLabel: "Delete chat",
+    });
+    if (!ok) return;
+
     await window.pywebview.api.delete_session(session.session_id);
     if (session.session_id === state.currentSessionId) {
       state.currentSessionId = null;
       state.messages = [];
+      state.editing = null;
       $("chat-title").textContent = "New Chat";
+      updateMeter(null);
       renderMessages();
     }
     await refreshSessions();
@@ -456,11 +540,155 @@ function emptyState() {
 }
 
 function userTurn(message) {
+  if (state.editing && state.editing === message.request_id) {
+    return userEditor(message);
+  }
+
   const turn = el("div", "turn turn-user");
   const bubble = autoDir(el("div", "bubble", message.text || ""));
   bubble.title = clockTime(message.timestamp);
   turn.append(bubble);
+
+  // No request_id means no way to tell the server which turn is being
+  // replaced, so there is nothing to edit -- that is a turn from a history
+  // file written before this feature existed. While a reply is in flight the
+  // control is left out too: editing would rewind a conversation the server is
+  // still adding to.
+  if (message.request_id && !state.pending) {
+    const foot = el("div", "turn-foot turn-foot-user");
+    const edit = el("button", "act-btn", "Edit");
+    edit.type = "button";
+    edit.title = "Edit this message and ask again";
+    edit.addEventListener("click", () => beginEdit(message));
+    foot.append(edit);
+    turn.append(foot);
+  }
   return turn;
+}
+
+/* The same turn, open for rewriting.
+ *
+ * The draft lives in state, not only in the textarea, because renderMessages()
+ * rebuilds the whole transcript -- a reply arriving for this session while
+ * someone is mid-sentence would otherwise throw their typing away. */
+function userEditor(message) {
+  const turn = el("div", "turn turn-user turn-editing");
+  const box = el("div", "edit-box");
+
+  const area = autoDir(el("textarea", "edit-area"));
+  area.value = state.editDraft;
+  area.addEventListener("input", () => { state.editDraft = area.value; });
+
+  const actions = el("div", "edit-actions");
+  const later = state.messages.length - messageIndex(message.request_id) - 1;
+  actions.append(
+    el(
+      "div",
+      "edit-warn",
+      later > 0
+        ? `Sending this removes the ${later} message${later === 1 ? "" : "s"} below it.`
+        : "The answer to this message will be replaced."
+    )
+  );
+
+  const cancel = el("button", "act-btn", "Cancel");
+  cancel.type = "button";
+  cancel.addEventListener("click", cancelEdit);
+
+  const save = el("button", "edit-save", "Save & resend");
+  save.type = "button";
+  save.addEventListener("click", () => saveEdit(message.request_id));
+
+  actions.append(cancel, save);
+
+  area.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); cancelEdit(); }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      saveEdit(message.request_id);
+    }
+  });
+
+  box.append(area, actions);
+  turn.append(box);
+
+  // After the node is in the document, or focus() lands on nothing. The
+  // caret goes to the END rather than selecting the whole message: an edit is
+  // usually a change to part of a question, and a select-all means the first
+  // keystroke silently destroys the rest of it.
+  setTimeout(() => {
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+    area.style.height = Math.min(area.scrollHeight + 2, 240) + "px";
+  }, 0);
+  return turn;
+}
+
+function messageIndex(requestId) {
+  return state.messages.findIndex(
+    (m) => m.role === "user" && m.request_id === requestId
+  );
+}
+
+function beginEdit(message) {
+  if (state.pending) return;
+  state.editing = message.request_id;
+  state.editDraft = message.text || "";
+  renderMessages();
+}
+
+function cancelEdit() {
+  state.editing = null;
+  state.editDraft = "";
+  renderMessages();
+  promptEl.focus();
+}
+
+/* Send the rewritten question, and drop everything the old one led to.
+ *
+ * The transcript is reloaded from the bridge rather than spliced here. The app
+ * and the server both unwind to this turn, and reading back what was actually
+ * stored is the only way the screen is guaranteed to agree with the file --
+ * patching it by hand is how the two drift apart. */
+async function saveEdit(requestId) {
+  if (state.pending) return;
+
+  const text = state.editDraft.trim();
+  const index = messageIndex(requestId);
+  const before = index >= 0 ? (state.messages[index].text || "").trim() : "";
+
+  state.editing = null;
+  state.editDraft = "";
+
+  // Nothing typed, or nothing changed: close the editor and leave the
+  // conversation alone. Resending identical words would still throw away
+  // every message under it, which is a lot to lose to a stray click on Save.
+  if (!text || text === before) {
+    renderMessages();
+    return;
+  }
+
+  setBusy(true);
+  const sent = await window.pywebview.api.edit_prompt(
+    requestId, text, state.model, state.mode
+  );
+  if (!sent) {
+    // The bridge refused it and nothing was changed on disk. Put the
+    // transcript back on screen as it was.
+    setBusy(false);
+    renderMessages();
+    return;
+  }
+
+  const session = await window.pywebview.api.load_session(sent.session_id);
+  state.currentSessionId = sent.session_id;
+  state.messages = session ? session.messages : [];
+  state.pending = { requestId: sent.request_id, startedAt: Date.now() };
+  $("chat-title").textContent = sent.title;
+  state.stickToBottom = true;
+  renderMessages();
+  updateMeter(lastUsage());
+  await refreshSessions();
 }
 
 function botTurn(message) {
@@ -619,6 +847,11 @@ async function openSession(sessionId) {
   if (!session) return;
   state.currentSessionId = session.session_id;
   state.messages = session.messages || [];
+  // An editor open on the session being left would reopen on whichever turn
+  // in the new one happens to share its request_id -- nothing does, so it
+  // would simply never close.
+  state.editing = null;
+  state.editDraft = "";
   state.stickToBottom = true;
   $("chat-title").textContent = session.title || "New Chat";
   renderMessages();
@@ -638,6 +871,8 @@ async function startNewChat() {
   }
   state.currentSessionId = session.session_id;
   state.messages = [];
+  state.editing = null;
+  state.editDraft = "";
   $("chat-title").textContent = session.title;
   renderMessages();
   updateMeter(null);
@@ -698,6 +933,12 @@ $("composer").addEventListener("submit", async (event) => {
 
   const text = promptEl.value.trim();
   if (!text) return;
+
+  // An editor left open belongs to a conversation that is about to grow past
+  // it. Close it rather than leaving a rewrite pointing at a turn that is no
+  // longer the last thing said.
+  state.editing = null;
+  state.editDraft = "";
 
   promptEl.value = "";
   autoGrow();
@@ -917,15 +1158,14 @@ function forgetProfile() {
 }
 
 function showProfileName(name) {
-  const row = $("profile-row");
-  if (!REMOTE) return;            // the desktop window has nobody to show
-  row.classList.remove("hidden");
+  if (!REMOTE) return;            // the window has one user and no profiles
   let stored = name;
   if (!stored) {
     try {
       stored = localStorage.getItem("bobi-profile-name");
     } catch (e) { /* see above */ }
   }
+  $("profile-row").classList.remove("hidden");
   $("profile-name").textContent = stored || "profile";
 }
 
@@ -938,9 +1178,14 @@ function chooseProfile() {
   });
 }
 
+/* True while the modal is showing. Guards against re-entry from the 409
+ * handler above: with no profile chosen, every poll tick is a 409. */
+let pickerOpen = false;
+
 async function openProfilePicker(onPicked) {
   const modal = $("profile-modal");
   const list = $("profile-list");
+  pickerOpen = true;
   modal.classList.remove("hidden");
   list.replaceChildren(el("div", "profile-empty", "Loading…"));
 
@@ -989,6 +1234,7 @@ async function openProfilePicker(onPicked) {
 }
 
 function closeProfilePicker(onPicked) {
+  pickerOpen = false;
   $("profile-modal").classList.add("hidden");
   if (onPicked) onPicked(profileId);
 }

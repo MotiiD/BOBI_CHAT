@@ -333,6 +333,231 @@ class TestRetry(AppTestCase):
         self.assertEqual(messages[0]["request_id"], again["request_id"])
 
 
+class TestEditPrompt(AppTestCase):
+    """Rewriting an earlier question and asking it again from that point."""
+
+    def _three_turns(self, api):
+        """Three answered exchanges. Returns the three request ids."""
+        ids = []
+        for n in (1, 2, 3):
+            sent = api.send_prompt(f"question {n}")
+            ids.append(sent["request_id"])
+            self.answer_all()
+            api.poll_response()
+        return ids
+
+    def test_everything_after_the_edited_turn_leaves_the_transcript(self):
+        api = self.make_api()
+        ids = self._three_turns(api)
+        session_id = api._current_session_id
+        self.assertEqual(len(api.load_session(session_id)["messages"]), 6)
+
+        sent = api.edit_prompt(ids[1], "question two, reworded")
+        self.assertIsNotNone(sent)
+
+        # The first exchange, then the reworded question. The old wording, the
+        # answer it drew, and the whole third exchange that followed are gone
+        # -- they were replies to a question nobody is asking any more.
+        messages = api.load_session(session_id)["messages"]
+        self.assertEqual(
+            [m.get("text") for m in messages if m["role"] == "user"],
+            ["question 1", "question two, reworded"],
+        )
+        self.assertEqual(len(messages), 3)
+
+    def test_the_edit_is_queued_as_a_new_request(self):
+        api = self.make_api()
+        ids = self._three_turns(api)
+        sent = api.edit_prompt(ids[0], "asked differently")
+
+        self.assertNotIn(sent["request_id"], ids)
+        path = os.path.join(self.requests_dir, sent["request_id"] + ".json")
+        with open(path, encoding="utf-8") as handle:
+            request = json.load(handle)
+        self.assertEqual(request["prompt"], "asked differently")
+        self.assertEqual(request["session_id"], api._current_session_id)
+
+    def test_the_request_names_the_turn_it_replaces(self):
+        # This field is the whole mechanism: it is how the server knows to
+        # unwind context window 2 to the same point the transcript unwound to.
+        api = self.make_api()
+        ids = self._three_turns(api)
+        sent = api.edit_prompt(ids[1], "reworded")
+
+        path = os.path.join(self.requests_dir, sent["request_id"] + ".json")
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["edit_of"], ids[1])
+
+    def test_an_ordinary_turn_names_nothing(self):
+        api = self.make_api()
+        sent = api.send_prompt("just asking")
+        path = os.path.join(self.requests_dir, sent["request_id"] + ".json")
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["edit_of"], "")
+
+    def test_a_retry_names_the_turn_it_replaces_too(self):
+        # A failed call leaves the user turn in the server's context on
+        # purpose. Resending without naming it would show the model the same
+        # question twice in a row.
+        api = self.make_api()
+        first = api.send_prompt("try me")
+        self.answer_all(status="error")
+        api.poll_response()
+
+        again = api.retry(first["request_id"])
+        path = os.path.join(self.requests_dir, again["request_id"] + ".json")
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["edit_of"], first["request_id"])
+
+    def test_the_edit_survives_a_restart(self):
+        api = self.make_api()
+        ids = self._three_turns(api)
+        api.edit_prompt(ids[1], "reworded")
+        session_id = api._current_session_id
+
+        fresh = self.make_api()
+        messages = fresh.load_session(session_id)["messages"]
+        self.assertEqual(
+            [m.get("text") for m in messages if m["role"] == "user"],
+            ["question 1", "reworded"],
+        )
+
+    def test_editing_the_first_question_retitles_the_chat(self):
+        # The title was cut from the wording that has just been replaced, so
+        # leaving it would name the chat after a question it no longer holds.
+        api = self.make_api()
+        ids = self._three_turns(api)
+        sent = api.edit_prompt(ids[0], "a completely different subject")
+
+        self.assertEqual(sent["title"], "a completely different subject")
+        self.assertEqual(
+            api.get_sessions()[0]["title"], "a completely different subject"
+        )
+
+    def test_editing_a_later_question_leaves_the_title_alone(self):
+        api = self.make_api()
+        ids = self._three_turns(api)
+        before = api.get_sessions()[0]["title"]
+        api.edit_prompt(ids[2], "something else entirely")
+        self.assertEqual(api.get_sessions()[0]["title"], before)
+
+    def test_an_empty_edit_is_a_no_op(self):
+        api = self.make_api()
+        ids = self._three_turns(api)
+        session_id = api._current_session_id
+
+        self.assertIsNone(api.edit_prompt(ids[1], "   "))
+        # Nothing thrown away on the way to refusing it.
+        self.assertEqual(len(api.load_session(session_id)["messages"]), 6)
+
+    def test_editing_an_unknown_request_is_a_no_op(self):
+        api = self.make_api()
+        self._three_turns(api)
+        session_id = api._current_session_id
+
+        self.assertIsNone(api.edit_prompt("no-such-request", "hello"))
+        self.assertEqual(len(api.load_session(session_id)["messages"]), 6)
+
+    def test_editing_without_an_open_session_is_a_no_op(self):
+        self.assertIsNone(self.make_api().edit_prompt("anything", "hello"))
+
+    def test_a_bot_turn_cannot_be_edited(self):
+        # Both messages of an exchange carry the same request_id, so the
+        # lookup has to match on role too -- editing the model's own words is
+        # not a thing this feature does.
+        api = self.make_api()
+        first = api.send_prompt("hello")
+        self.answer_all()
+        api.poll_response()
+
+        messages = api.load_session(api._current_session_id)["messages"]
+        self.assertEqual(messages[1]["role"], "bot")
+        self.assertEqual(messages[1]["request_id"], first["request_id"])
+
+        sent = api.edit_prompt(first["request_id"], "hello again")
+        after = api.load_session(api._current_session_id)["messages"]
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["role"], "user")
+        self.assertEqual(after[0]["request_id"], sent["request_id"])
+
+    def test_the_edit_keeps_the_original_model_and_mode_by_default(self):
+        api = self.make_api()
+        first = api.send_prompt("hello", model="gemini-x", mode="Code")
+        self.answer_all()
+        api.poll_response()
+
+        sent = api.edit_prompt(first["request_id"], "hello again")
+        path = os.path.join(self.requests_dir, sent["request_id"] + ".json")
+        with open(path, encoding="utf-8") as handle:
+            request = json.load(handle)
+        self.assertEqual(request["model"], "gemini-x")
+        self.assertEqual(request["mode"], "Code")
+
+    def test_the_pickers_win_when_they_say_something(self):
+        api = self.make_api()
+        first = api.send_prompt("hello", model="gemini-x", mode="Code")
+        self.answer_all()
+        api.poll_response()
+
+        sent = api.edit_prompt(
+            first["request_id"], "again", model="gemini-y", mode="Hebrew"
+        )
+        path = os.path.join(self.requests_dir, sent["request_id"] + ".json")
+        with open(path, encoding="utf-8") as handle:
+            request = json.load(handle)
+        self.assertEqual(request["model"], "gemini-y")
+        self.assertEqual(request["mode"], "Hebrew")
+
+    def test_a_queue_failure_leaves_the_conversation_intact(self):
+        # The tail is only worth throwing away if the new question actually
+        # went out. If the queue refuses the write, nothing was asked, so
+        # nothing should have been lost.
+        api = self.make_api()
+        ids = self._three_turns(api)
+        session_id = api._current_session_id
+        before = list(api.load_session(session_id)["messages"])
+
+        shutil.rmtree(self.requests_dir)
+        self.assertIsNone(api.edit_prompt(ids[1], "reworded"))
+
+        after = api.load_session(session_id)["messages"]
+        self.assertEqual(after, before)
+
+    def test_a_late_answer_to_an_edited_turn_is_discarded(self):
+        # The original may still be sitting in the server's processing folder.
+        # Its answer must not be stitched onto the conversation that replaced
+        # it.
+        api = self.make_api()
+        first = api.send_prompt("original wording")
+        self.answer_all()
+        api.poll_response()
+
+        sent = api.edit_prompt(first["request_id"], "new wording")
+        session_id = sent["session_id"]
+
+        stale = {
+            "request_id": first["request_id"],
+            "client_id": "client-AAA",
+            "session_id": session_id,
+            "status": "ok",
+            "blocks": [{"type": "text", "content": "answer to the old wording"}],
+            "usage": {},
+            "created_at": stamp(),
+        }
+        out = os.path.join(self.responses_dir, first["request_id"] + ".json")
+        with open(out, "w", encoding="utf-8") as handle:
+            json.dump(stale, handle)
+
+        self.assertEqual(api.poll_response(), [])
+        texts = [
+            plain_text(m.get("blocks", []))
+            for m in api.load_session(session_id)["messages"]
+            if m["role"] == "bot"
+        ]
+        self.assertNotIn("answer to the old wording", texts)
+        self.assertFalse(os.listdir(self.responses_dir))
+
+
 class TestCancel(AppTestCase):
     def test_cancel_records_a_stopped_turn(self):
         api = self.make_api()

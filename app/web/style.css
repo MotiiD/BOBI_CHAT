@@ -126,7 +126,33 @@ html, body {
   padding: 14px 14px 10px;
 }
 
-.brand { font-weight: 600; letter-spacing: 0.12em; font-size: 13px; }
+/* Two wordmarks, one per theme, both with transparent backgrounds: the white
+   one for the dark sidebar, the black one for the light sidebar. Neither is
+   tinted or filtered -- a knocked-out logo loses the artwork's own weight, and
+   the two files already exist.
+
+   The swap is a CSS rule on [data-theme] rather than a src= change in script,
+   so the right one is painted on the very first frame. Both files are
+   requested either way, which is the point: switching theme never waits on a
+   download. width:auto against a fixed height keeps the aspect ratio if the
+   artwork is ever replaced with a differently proportioned file. */
+.brand { height: 26px; display: flex; align-items: center; min-width: 0; }
+.brand img {
+  height: 100%;
+  width: auto;
+  display: block;
+}
+
+/* Dark is the default theme and the default here too, so a page rendered
+   before initTheme() runs still shows a readable mark.
+
+   Every selector here is qualified with .brand for a reason: `.brand img`
+   above sets display:block and outranks a bare class on specificity whatever
+   the source order, so an unqualified `.brand-for-light { display: none }`
+   loses and BOTH wordmarks paint, one on top of the other. */
+.brand .brand-for-light { display: none; }
+[data-theme="light"] .brand .brand-for-dark { display: none; }
+[data-theme="light"] .brand .brand-for-light { display: block; }
 
 .icon-btn {
   width: 28px; height: 28px;
@@ -160,7 +186,7 @@ html, body {
 
 .session {
   position: relative;
-  padding: 9px 30px 9px 10px;
+  padding: 9px 10px;
   margin-bottom: 2px;
   border-radius: 8px;
   cursor: pointer;
@@ -169,8 +195,14 @@ html, body {
 .session:hover { background: var(--bg-raised); }
 .session.active { background: var(--bg-raised); box-shadow: inset 2px 0 0 var(--accent); }
 
+/* The reserved strip is padding-RIGHT, not padding-inline-end, and on the
+   title alone. The buttons are pinned to the physical right edge, so that is
+   the space that has to be kept clear whichever direction the title runs --
+   and the meta line below sits under the buttons, not behind them, so it
+   keeps the full width. */
 .session-title {
   font-size: 13px;
+  padding-right: 48px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -184,13 +216,24 @@ html, body {
   margin-top: 2px;
 }
 
+/* Always laid out, never display:none.
+
+   These used to appear only on hover, which hides the delete control from
+   anyone who does not already know it is there -- and on a touch screen there
+   is no hover at all, so it could not be reached. They are dimmed instead:
+   present enough to be found, quiet enough not to compete with the chat
+   titles, and full strength on the row under the pointer or holding focus. */
 .session-menu {
   position: absolute;
   top: 6px; right: 4px;
-  display: none;
+  display: flex;
   gap: 2px;
+  opacity: 0.45;
+  transition: opacity var(--speed);
 }
-.session:hover .session-menu { display: flex; }
+.session:hover .session-menu,
+.session.active .session-menu,
+.session-menu:focus-within { opacity: 1; }
 
 .session-menu button {
   width: 22px; height: 22px;
@@ -202,7 +245,8 @@ html, body {
   line-height: 1;
 }
 .session-menu button:hover { background: var(--bg); color: var(--text); }
-.session-menu button.danger:hover { color: var(--error); }
+.session-menu button.danger:hover { background: var(--tint-error); color: var(--error); }
+.session-menu button:focus-visible { outline: 1px solid var(--accent); }
 
 .rename-input {
   width: 100%;
@@ -346,6 +390,41 @@ html, body {
 }
 #profile-create:hover { opacity: 0.88; }
 
+/* ── Confirm dialog ────────────────────────────────────────── */
+
+/* Narrower than the profile picker: it asks one question and offers two
+   answers, and a wide box for that reads as a page rather than as a prompt. */
+.modal-confirm { max-width: 340px; }
+.modal-confirm .modal-sub { margin-bottom: 18px; line-height: 1.5; }
+
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+.btn-quiet, .btn-danger {
+  padding: 8px 15px;
+  border-radius: 9px;
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.btn-quiet {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+}
+.btn-quiet:hover { background: var(--bg); color: var(--text); }
+
+/* The destructive answer is the one carrying the colour. It is also the one
+   that takes focus, so Enter confirms and Escape backs out -- the button is
+   filled precisely so nobody presses it without seeing which it is. */
+.btn-danger {
+  border: 1px solid var(--error);
+  background: var(--error);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+.btn-danger:hover { opacity: 0.88; }
+.btn-quiet:focus-visible, .btn-danger:focus-visible { outline: 2px solid var(--accent); }
+
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; }
 .dot-online { background: var(--success); }
 .dot-offline { background: var(--error); }
@@ -410,7 +489,14 @@ html, body {
   to   { opacity: 1; transform: none; }
 }
 
-.turn-user { display: flex; justify-content: flex-end; }
+/* A column, not a row: the bubble still sits against the right edge, but the
+   Edit control now has somewhere to live underneath it instead of beside it. */
+.turn-user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  position: relative;
+}
 
 .bubble {
   max-width: 82%;
@@ -593,7 +679,23 @@ ul.md-list ul.md-list ul.md-list { list-style: square; }
   opacity: 0;
   transition: opacity var(--speed);
 }
-.turn-bot:hover .turn-foot, .turn-foot.always { opacity: 1; }
+.turn-bot:hover .turn-foot,
+.turn-user:hover .turn-foot,
+.turn-foot.always { opacity: 1; }
+/* Lifted out of the flow and parked in the gap the turn already leaves below
+   itself. In the flow it reserved its own height on EVERY message sent --
+   around thirty invisible pixels under each one, doubling the space between a
+   question and its answer for a control that is not on screen. It is shorter
+   than that gap, so it never reaches the turn underneath.
+
+   It also loses the negative margin that pulls the bot's row back to the text
+   edge: this one is a single button hanging off the right edge instead. */
+.turn-foot-user {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  margin: 1px 0 0;
+}
 .turn-foot:focus-within { opacity: 1; }
 .turn-foot > span { padding-inline: 9px; }
 
@@ -610,6 +712,67 @@ ul.md-list ul.md-list ul.md-list { list-style: square; }
 }
 .act-btn:hover { background: var(--bg-raised); color: var(--text); border-color: var(--border); }
 .retry-btn { color: var(--accent); }
+
+/* ── Editing an earlier question ───────────────────────────── */
+
+/* The editor takes the full reading column rather than the bubble's 82%:
+   rewriting a question needs more room than reading it back does, and a
+   textarea that reflows as it narrows makes the old wording hard to scan. */
+.edit-box {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--accent);
+  border-radius: 14px;
+  background: var(--bg-raised);
+}
+
+.edit-area {
+  display: block;
+  width: 100%;
+  min-height: 62px;
+  max-height: 240px;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--reading);
+  line-height: 1.55;
+  resize: vertical;
+}
+.edit-area:focus { outline: none; }
+
+.edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+/* Says out loud what Save is about to cost, because the cost is the whole
+   point of the feature and it is not reversible. */
+.edit-warn {
+  margin-inline-end: auto;
+  font-size: 11px;
+  color: var(--text-faint);
+  line-height: 1.4;
+}
+
+.edit-save {
+  padding: 6px 13px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.edit-save:hover { opacity: 0.88; }
+.edit-save:disabled { opacity: 0.45; cursor: default; }
 
 /* ── Thinking ──────────────────────────────────────────────── */
 

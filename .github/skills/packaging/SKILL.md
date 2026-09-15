@@ -11,12 +11,14 @@ build of `app/` or `server/`, or that edits `.vscode/tasks.json`.
 
 ```bash
 python -m PyInstaller --name BOBI --onefile --windowed \
+  --icon "<absolute-path-to-repo>/pic/logo-rounded.ico" \
   --paths app --paths contract \
   --add-data "<absolute-path-to-repo>/app/web;web" \
   --distpath dist/app --workpath build/app --specpath build/app \
   app/main.py
 
 python -m PyInstaller --name BOBI-SERVER --onefile --console \
+  --icon "<absolute-path-to-repo>/pic/logo-rounded.ico" \
   --paths server --paths contract \
   --distpath dist/server --workpath build/server --specpath build/server \
   server/main.py
@@ -114,7 +116,33 @@ does not exist. Whoever deploys the built exe needs to move `dist/app/` (or
 same depth `app/` and `server/` occupy in the source tree — or edit the
 copied `config.json`'s paths to match wherever it actually ends up.
 
-### 7. `--onefile` vs `--onedir`
+### 7. `--icon` wants a `.ico`, and 256 is the ceiling
+
+Point it at `pic/logo-rounded.ico`, which is **committed rather than generated
+during the build**. PyInstaller can convert a `.png` on the fly, but only when
+Pillow is installed — and Pillow is not a dependency of this project. Building
+must not start requiring one.
+
+An ICO directory entry stores each side in a **single byte**, so 512 cannot be
+expressed; `logo-rounded-512.png` is downscaled into entries at
+16/24/32/48/64/128/256 (the regeneration snippet is in `README.md`, "Brand
+assets"). Windows picks per context — 16 for the title bar, 32 for the
+taskbar, 256 for large tiles — so shipping only one size leaves the others to
+be scaled badly by the OS.
+
+To verify the icon actually landed rather than trusting the flag, look for the
+ICO's own image bytes inside the built exe:
+
+```python
+ico = open("pic/logo-rounded.ico", "rb").read()
+exe = open("dist/app/BOBI.exe", "rb").read()
+print(ico[-14597:][:100] in exe)      # the 256px entry's first bytes
+```
+
+The Win32 `EnumResourceNamesW` route is the "proper" check and crashes CPython
+3.14 in a callback — do not spend time on it.
+
+### 8. `--onefile` vs `--onedir`
 
 | | `--onefile` | `--onedir` |
 |---|---|---|
@@ -128,7 +156,7 @@ the default `--contents-directory` puts data files in an `_internal/`
 subfolder rather than next to the exe, which changes what `_bundle_dir()`
 needs to return.
 
-### 8. Running the wrong Python
+### 9. Running the wrong Python
 
 If more than one Python install exists on a machine, `pip install <pkg>`
 and `pyinstaller` on `PATH` can silently resolve to *different* interpreters

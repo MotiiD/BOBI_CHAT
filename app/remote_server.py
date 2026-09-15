@@ -38,6 +38,7 @@ ALLOWED_METHODS = {
     "delete_session",
     "get_status",
     "send_prompt",
+    "edit_prompt",
     "retry",
     "cancel",
     "poll_response",
@@ -54,6 +55,13 @@ _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
+    # Without these the fallback is application/octet-stream. A browser will
+    # still sniff an <img>, but a favicon served as a binary blob is ignored,
+    # which is a confusing thing to debug for something that "should just work".
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
 }
 
 
@@ -86,6 +94,22 @@ def _make_handler(profiles, web_dir, log):
             path = urlsplit(self.path).path
             if path == "/":
                 path = "/index.html"
+
+            # The transport marker, generated rather than read: the copy on
+            # disk says false, and it is what the desktop window gets from
+            # pywebview's own file server. Anyone reaching this server is by
+            # definition a browser on the network. See app/web/transport.js.
+            if path == "/transport.js":
+                body = b"window.BOBI_REMOTE = true;\n"
+                self.send_response(200)
+                self.send_header("Content-Type", _CONTENT_TYPES[".js"])
+                self.send_header("Content-Length", str(len(body)))
+                # Never cached: a stale `false` here would silently turn a
+                # browser tab into a window that cannot talk to anything.
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             target = os.path.normpath(os.path.join(web_dir, path.lstrip("/")))
             if not target.startswith(web_dir_norm) or not os.path.isfile(target):
                 self.send_response(404)
@@ -208,7 +232,8 @@ def serve_forever(server, log):
     """Run the server in this thread until interrupted.
 
     Web mode has no window and nothing else to do, so the server owns the main
-    thread -- there is no daemon thread to outlive.
+    thread -- there is no daemon thread to outlive. Ctrl+C in its console
+    window is how it stops.
     """
     try:
         server.serve_forever()

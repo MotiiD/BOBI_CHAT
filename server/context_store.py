@@ -94,16 +94,49 @@ class ContextStore:
     def save(self, context):
         atomic_write_json(self._path(context["session_id"]), context)
 
-    def append(self, context, role, content):
+    def append(self, context, role, content, request_id=None):
         """Add a message and immediately re-bound the context.
 
         The model's reply has to be budgeted too. Compacting only before the
         LLM call leaves the reply unaccounted for, so the stored context drifts
         past the budget one turn at a time and the overflow only shows up on
         the request after the one that caused it.
+
+        `request_id` tags the message with the turn that produced it, which is
+        what lets truncate_from() find a turn again later. It costs nothing at
+        request time -- _message_cost() budgets `content` only -- and it is the
+        only handle on a context message that survives compaction, since
+        position shifts every time an older turn is evicted.
         """
-        context["messages"].append({"role": role, "content": content})
+        message = {"role": role, "content": content}
+        if request_id:
+            message["request_id"] = request_id
+        context["messages"].append(message)
         self.compact(context)
+
+    def truncate_from(self, context, request_id):
+        """Drop the turn `request_id` produced, and everything after it.
+
+        Editing a message halfway up a conversation has to unmake the future
+        that grew out of it: the old wording, the answer it drew, and every
+        exchange that followed were all downstream of a question the user is
+        now asking differently. Leaving them in context window 2 would have the
+        model answer the new wording while still remembering the old one and
+        its own replies to it.
+
+        Returns True if anything was dropped. False means the turn is no longer
+        in the window at all -- it was evicted into the summary -- and the
+        caller should carry on rather than fail: there is nothing downstream of
+        a turn the model can no longer see.
+        """
+        if not request_id:
+            return False
+        messages = context["messages"]
+        for index, message in enumerate(messages):
+            if message.get("request_id") == request_id:
+                context["messages"] = messages[:index]
+                return True
+        return False
 
     # -- Budget --
 

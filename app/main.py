@@ -12,13 +12,16 @@ import profiles as profiles_module
 import remote_server
 from api import Api
 
-# The two ways this executable can run, chosen by "mode" in config.json.
+# How this executable runs, chosen by "web_mode" in config.json:
 #
-# They are exclusive on purpose. Running both at once means two servers
+#   false -- a desktop window on this PC, over the js_api bridge, one history
+#   true  -- an HTTP server on web.host:web.port, no window, profiles enabled,
+#            a console window showing the log
+#
+# The two are exclusive on purpose. Running both at once means two servers
 # fighting over one port whenever a second copy starts, and a desktop window
 # quietly serving the LAN is not something anyone should get by accident.
-MODE_APP = "app"   # a desktop window on this PC, talking over the js_api bridge
-MODE_WEB = "web"   # an HTTP server on host:port, no window, profiles enabled
+WEB_MODE_KEY = "web_mode"
 
 
 def _exe_dir():
@@ -61,11 +64,48 @@ def log_line(message):
     folder that vanished mid-session) leave any trace at all.
     """
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"[{stamp}] {message}"
     try:
         with open(_log_path(), "a", encoding="utf-8") as f:
-            f.write(f"[{stamp}] {message}\n")
+            f.write(line + "\n")
     except OSError:
         pass
+    # Mirror to the console when there is one (web mode allocates its own;
+    # see _attach_console). Guarded because a --windowed build's stdout is
+    # None until then, and print() on it raises.
+    if _console_attached:
+        try:
+            print(line, flush=True)
+        except (OSError, ValueError):
+            pass
+
+
+_console_attached = False
+
+
+def _attach_console():
+    """Give this process a console window, so web mode is visible.
+
+    BOBI.exe is built --windowed: no console, and stdout/stderr are None.
+    That is right for the desktop window and wrong for web mode, where the
+    server is the whole program -- with nothing on screen it ran as an
+    invisible background process, with no log to watch and no Ctrl+C to stop
+    it. AllocConsole gives it a cmd window in the taskbar like any server.
+
+    Running from a terminal (python main.py, or a --console build) already
+    has one; AllocConsole fails harmlessly then and stdout is left as is.
+    """
+    global _console_attached
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        try:
+            if ctypes.windll.kernel32.AllocConsole():
+                ctypes.windll.kernel32.SetConsoleTitleW("BOBI web mode")
+                sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+                sys.stderr = sys.stdout
+                sys.stdin = open("CONIN$", "r", encoding="utf-8")
+        except OSError:
+            return  # no console; app.log still gets everything
+    _console_attached = sys.stdout is not None
 
 
 def _fatal(message):
@@ -128,13 +168,26 @@ def load_config():
 
     config.setdefault("request_timeout_seconds", 180)
 
-    mode = (config.get("mode") or MODE_APP).strip().lower()
-    if mode not in (MODE_APP, MODE_WEB):
+    # A config still carrying the old string key would otherwise start silently
+    # in the wrong mode -- "mode": "web" reads as "web_mode absent, so False".
+    # Say so instead.
+    if "mode" in raw_config:
         _fatal(
-            f"Error: 'mode' must be \"{MODE_APP}\" or \"{MODE_WEB}\" in "
-            f"config.json, not {mode!r}"
+            'Error: config.json uses the old \'"mode": "app"/"web"\' setting. '
+            'Replace it with \'"web_mode": true\' (an HTTP server) or '
+            '\'"web_mode": false\' (a desktop window).'
         )
-    config["mode"] = mode
+
+    web_mode = config.get(WEB_MODE_KEY, False)
+    # Only a real boolean. A string "false" is true in Python, and silently
+    # serving the network because of a pair of quotes is not a failure anyone
+    # would think to look for.
+    if not isinstance(web_mode, bool):
+        _fatal(
+            f"Error: '{WEB_MODE_KEY}' must be true or false in config.json, "
+            f"not {web_mode!r}"
+        )
+    config[WEB_MODE_KEY] = web_mode
 
     if not raw_config.get("client_id", "").strip():
         client_id = str(uuid.uuid4())
@@ -147,8 +200,28 @@ def load_config():
     return config
 
 
+def _registry(config):
+    """The profile registry over this install's history folder."""
+    return profiles_module.Profiles(
+        config["history_dir"],
+        make_api=profiles_module.api_factory(
+            config["requests_dir"],
+            config["responses_dir"],
+            config["history_dir"],
+            config["request_timeout_seconds"],
+            log_line,
+        ),
+        log=log_line,
+    )
+
+
 def run_app_mode(config, web_dir):
-    """A desktop window on this machine. One user, one history, no server."""
+    """A desktop window on this machine. One user, one history, no server.
+
+    Profiles are web mode's, and only web mode's. The window reads the history
+    folder directly, keyed by the client_id in config.json -- the behaviour it
+    has always had.
+    """
     api = Api(
         config["requests_dir"],
         config["responses_dir"],
@@ -177,20 +250,14 @@ def run_app_mode(config, web_dir):
 def run_web_mode(config, web_dir):
     """An HTTP server for browsers on the network. Many users, one per profile.
 
-    No window is opened: this is a background service, and the console it
-    prints to is the only thing it owns.
+    No app window is opened: this is a background service, and the console it
+    prints to is the only thing it owns. The executable is built --windowed,
+    which has no console, so one is allocated here -- otherwise web mode was
+    a process in Task Manager and nothing else, with no log to look at and no
+    Ctrl+C to stop it.
     """
-    registry = profiles_module.Profiles(
-        config["history_dir"],
-        make_api=profiles_module.api_factory(
-            config["requests_dir"],
-            config["responses_dir"],
-            config["history_dir"],
-            config["request_timeout_seconds"],
-            log_line,
-        ),
-        log=log_line,
-    )
+    _attach_console()
+    registry = _registry(config)
 
     try:
         server, host, port = remote_server.create(config, registry, web_dir, log_line)
@@ -213,7 +280,7 @@ def main():
     config = load_config()
     web_dir = os.path.join(_bundle_dir(), "web")
 
-    if config["mode"] == MODE_WEB:
+    if config[WEB_MODE_KEY]:
         run_web_mode(config, web_dir)
     else:
         run_app_mode(config, web_dir)

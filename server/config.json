@@ -23,8 +23,8 @@
     }
   ],
 
-  "context_budget_tokens": 8000,
-  "reserve_output_tokens": 1024,
+  "context_budget_tokens": 16000,
+  "reserve_output_tokens": 4096,
 
   "llm": {
     "enabled": true,
@@ -41,7 +41,7 @@
     "api_key_env": "LLM_API_KEY",
 
     "temperature": 0.7,
-    "max_tokens": 1024,
+    "max_tokens": 4096,
 
     "connect_timeout": 10,
     "read_timeout": 120,

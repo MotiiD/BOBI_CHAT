@@ -257,7 +257,15 @@ class Api:
 
     # -- Queue --
 
-    def send_prompt(self, text, model=None, mode=None):
+    def send_prompt(self, text, model=None, mode=None, edit_of=""):
+        """Queue one turn.
+
+        `edit_of` names a turn this one replaces -- an edit of an earlier
+        question, or a retry of one that failed. The server drops that turn and
+        everything after it from context window 2 before adding this one. It is
+        a request_id and never history: the app still gets no vote over what
+        the model is shown, only over which of its own turns is being redone.
+        """
         text = (text or "").strip()
         if not text:
             return None
@@ -281,6 +289,9 @@ class Api:
                     # prompt of its own into context window 2.
                     "model": (model or "").strip(),
                     "mode": (mode or "").strip(),
+                    # "" for an ordinary turn; the server treats a missing or
+                    # empty value as "nothing to unwind".
+                    "edit_of": (edit_of or "").strip(),
                     "created_at": now,
                 },
             )
@@ -322,6 +333,12 @@ class Api:
 
         The failed exchange is dropped from the transcript first, so a retry
         reads as one clean question and answer rather than a wall of errors.
+
+        `edit_of` matters even though the wording is unchanged. A failed call
+        leaves the user turn in the server's context window -- it is saved
+        before the error is returned, on purpose, so the question is not lost
+        -- and resending without it would append the same question a second
+        time and show the model two identical turns in a row.
         """
         session = self._sessions.get(self._current_session_id)
         if not session:
@@ -346,7 +363,75 @@ class Api:
             m for m in session["messages"] if m.get("request_id") != request_id
         ]
         self._save_session(session["session_id"])
-        return self.send_prompt(prompt, model, mode)
+        return self.send_prompt(prompt, model, mode, edit_of=request_id)
+
+    def edit_prompt(self, request_id, text, model=None, mode=None):
+        """Reword an earlier question and ask it again from that point.
+
+        Everything from the edited turn onwards leaves the transcript -- the
+        old wording, its answer, and every exchange after it. That is not
+        tidying: those turns were answers to a question that is no longer being
+        asked, and a conversation that kept them would read as though the model
+        had replied to something nobody said.
+
+        The server unwinds context window 2 to the same point, keyed by
+        `edit_of`. It is the same mechanism retry() uses.
+
+        Returns the same shape as send_prompt(), or None if the turn cannot be
+        edited -- an unknown request_id, a turn in another session, or an empty
+        replacement. Callers must treat None as "nothing changed": the
+        transcript is left exactly as it was.
+        """
+        text = (text or "").strip()
+        if not text:
+            return None
+
+        session = self._sessions.get(self._current_session_id)
+        if not session:
+            return None
+
+        index = next(
+            (
+                i
+                for i, m in enumerate(session["messages"])
+                if m["role"] == "user" and m.get("request_id") == request_id
+            ),
+            None,
+        )
+        if index is None:
+            return None
+
+        original = session["messages"][index]
+        # The pickers win when they say something, so an edit can also switch
+        # model or mode; the original turn's choices are the fallback rather
+        # than whatever the server would default to.
+        model = (model or "").strip() or original.get("model", "")
+        mode = (mode or "").strip() or original.get("mode", "")
+
+        # Truncate BEFORE sending: send_prompt() appends the new user turn to
+        # this same list, and it has to land at the end of the shortened
+        # transcript, not after the turns being replaced.
+        kept, dropped = session["messages"][:index], session["messages"][index:]
+        session["messages"] = kept
+
+        # Editing the first question renames the chat, the way sending it the
+        # first time did -- the title was cut from the wording just replaced.
+        # send_prompt() does the retitling; clearing it here is what makes the
+        # turn it is about to append look like the first one.
+        title = session["title"]
+        if not any(m["role"] == "user" for m in kept):
+            session["title"] = "New Chat"
+
+        sent = self.send_prompt(text, model, mode, edit_of=request_id)
+        if sent is None:
+            # The queue refused the write, so nothing was asked and nothing
+            # should have been thrown away. Put the conversation back rather
+            # than leaving the user with a transcript that lost its tail to a
+            # message that was never sent.
+            session["messages"] = kept + dropped
+            session["title"] = title
+            self._save_session(session["session_id"])
+        return sent
 
     def cancel(self, request_id):
         """Stop waiting on a request.

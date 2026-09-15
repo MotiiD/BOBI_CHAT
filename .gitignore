@@ -1,6 +1,9 @@
 # Runtime state -- not source. See README.md "Runtime data". Safe to delete;
 # each half recreates its folder on startup (os.makedirs(..., exist_ok=True)).
 /history/*.json
+# Web mode gives each profile its own folder under history/, which the line
+# above does not reach -- those are transcripts too, and personal ones.
+/history/*/
 /server/context/*.json
 /queue/requests/*.json
 /queue/processing/*.json

@@ -41,23 +41,30 @@ responses are routed to the right window and sessions stay separate per client.
 
 ### Two modes
 
-`mode` in `app/config.json` decides what `app/main.py` starts. They are
+`web_mode` in `app/config.json` decides what `app/main.py` starts. They are
 exclusive: one process is either a window or a server, never both.
 
-| | `"mode": "app"` | `"mode": "web"` |
+| | `"web_mode": false` | `"web_mode": true` |
 |---|---|---|
 | What opens | A desktop window on this PC | Nothing — an HTTP server |
 | Who can use it | Whoever is at the machine | Any device that can reach `host:port` |
 | Transport | pywebview's `js_api` bridge | `POST /api/<method>` as JSON |
-| History | One, from `client_id` | One **per profile** |
+| History | One, read straight from `history/` | One **per profile**, in `history/<profile-id>/` |
+| Profiles | No — a window has one user | Yes, chosen on first visit |
 | Stops with | Closing the window | Ctrl+C |
 
 ```jsonc
 {
-  "mode": "web",
+  "web_mode": true,
   "web": { "host": "0.0.0.0", "port": 8765 }   // 0.0.0.0 = every interface
 }
 ```
+
+It must be a real boolean. The string `"false"` is *true* in Python, and
+serving the network because of a stray pair of quotes is not a failure anyone
+would think to look for, so anything that is not `true`/`false` is refused at
+startup with a message rather than guessed at. Omitting the key entirely means
+the window — never the server.
 
 Put a specific address in `host` to bind one interface, or `127.0.0.1` to keep
 it on this machine. The port actually bound is printed on startup, which
@@ -71,18 +78,29 @@ making your own browser POST to it.
 
 ### Profiles (web mode only)
 
-The desktop window has one user by definition. A server on the network does
-not, so the first thing a browser sees is a picker: choose an existing profile
-or create one. Each profile is a separate history folder and its own
-`client_id`, which is what keeps two people's chats — and the replies coming
-back through the queue — from mixing. The choice is remembered per browser;
-"Switch" in the sidebar changes it.
+The desktop window has one user by definition, and reads its chats straight
+out of `history/` using the `client_id` from its config. A server on the
+network does not, so the first thing a browser sees is a picker: choose an
+existing profile or create one. Each profile is a separate history folder and
+its own `client_id`, which is what keeps two people's chats — and the replies
+coming back through the queue — from mixing. The choice is remembered per
+browser; "Switch" in the sidebar changes it.
+
+The two live in the same tree without seeing each other. `profiles.json` and
+the per-profile folders are not session files, so the window ignores them; the
+window's own transcripts sit in the root, which is nobody's profile. Running
+one mode does not disturb the other's history.
 
 ```
 history/
-  profiles.json                     the registry
+  <session-id>.json                 the window's own chats
+  profiles.json                     the registry (web mode)
   <profile-id>/<session-id>.json    that profile's chats
 ```
+
+There is deliberately **no way to create or choose a profile from the desktop
+window.** It has one user, it reads `history/` directly, and that is the whole
+of its logic.
 
 ## Features
 
@@ -101,6 +119,12 @@ history/
   slow rather than broken.
 - Failed turns render as an error box with a **Retry** button that resends the
   same prompt and removes the dead end from the transcript.
+- **Edit an earlier question** and ask it again from that point. Hovering any
+  message you sent reveals an Edit control; saving a rewrite drops that turn
+  and everything after it from *both* context windows, so the model answers
+  the new wording without still remembering the old one and its own replies
+  to it. The editor says how many messages the change will remove before you
+  commit to it.
 - Copy any reply as plain text.
 - Timestamps on every turn.
 
@@ -108,7 +132,11 @@ history/
 - Sidebar of all conversations, most recently updated first, with a preview of
   the last message.
 - Search across titles and message text.
-- Rename (double-click or the row menu) and delete.
+- Rename (double-click or the pencil on the row) and delete (the ✕ beside
+  it). The delete controls are always visible rather than hover-only, so they
+  can be reached on a touch screen, and deleting asks first — naming the chat
+  and counting what is in it, since a row shows a title but not how much
+  conversation is behind it.
 - Auto-titled from your first message; a title you choose is never overwritten.
 - Full history persists in `history/` and survives restarts.
 
@@ -121,7 +149,9 @@ history/
   forever.
 
 **Interface**
-- Dark and light themes, remembered between launches.
+- Dark and light themes, remembered between launches. The sidebar wordmark
+  ships in two versions and swaps with the theme — white artwork on the dark
+  sidebar, black on the light one.
 - Auto-growing composer; Enter sends, Shift+Enter adds a line.
 - Ctrl+N for a new chat, Ctrl+K to focus search.
 - Scroll-to-bottom hint that appears only when you have scrolled away, and
@@ -310,7 +340,7 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-141 tests, standard library only, no network access required.
+271 tests, standard library only, no network access required.
 
 | File | Covers |
 |---|---|
@@ -319,7 +349,7 @@ python -m unittest discover -s tests -v
 | `test_llm_client.py` | The HTTP client against a real local server: happy path, retry and backoff, `Retry-After`, timeouts that must not retry, malformed bodies, and that the API key never appears in an error |
 | `test_blocks.py` | Text-to-blocks parsing: fences, headings, dividers, callout styles, unclosed fences, inline `**bold**`/`` `code` `` spans |
 | `test_server.py` | Request handling: blocks in the response, both turns reaching the context, usage reporting, that a failed call does not poison the context, recovery of requests abandoned by a crashed run, model/mode selection and fallback |
-| `test_app_features.py` | Server status (including the grace window that keeps one late heartbeat from reading as an outage), rename, delete, retry, client-side request expiry, and answers that arrive while the app is closed |
+| `test_app_features.py` | Server status (including the grace window that keeps one late heartbeat from reading as an outage), rename, delete, retry, editing an earlier question (including that a queue failure leaves the conversation intact and that a late answer to the replaced turn is discarded), client-side request expiry, and answers that arrive while the app is closed |
 | `test_remote_server.py` | Web mode as a server: static files, path-escape refusal, the method allowlist, profile routing and isolation, and that a body of arbitrary bytes is a clean 400 rather than a dropped connection |
 | `test_profiles.py` | The profile registry: creation rules, persistence, a corrupt index, and one `Api` (with its own history and `client_id`) per profile |
 | `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge |
@@ -337,10 +367,10 @@ Server` / `Build All`), or by hand:
 
 ```bash
 pip install pywebview pyinstaller
-python -m PyInstaller --name BOBI --onefile --windowed --paths app --paths contract --add-data "<absolute-path>/app/web;web" --distpath dist/app --workpath build/app --specpath build/app app/main.py
+python -m PyInstaller --name BOBI --onefile --windowed --icon "<absolute-path>/pic/logo-rounded.ico" --paths app --paths contract --add-data "<absolute-path>/app/web;web" --distpath dist/app --workpath build/app --specpath build/app app/main.py
 cp app/config.json dist/app/config.json
 
-python -m PyInstaller --name BOBI-SERVER --onefile --console --paths server --paths contract --distpath dist/server --workpath build/server --specpath build/server server/main.py
+python -m PyInstaller --name BOBI-SERVER --onefile --console --icon "<absolute-path>/pic/logo-rounded.ico" --paths server --paths contract --distpath dist/server --workpath build/server --specpath build/server server/main.py
 cp server/config.json dist/server/config.json
 ```
 
@@ -354,7 +384,36 @@ first's.
 
 **Deployment note:** wherever you place the built folder, it needs to sit as
 a **sibling of `queue/` and `history/`** — the same depth `app/`/`server/`
-occupy in this tree — since `config.json`'s paths are relative to it.
+occupy in this tree — since `config.json`'s paths are relative to it. The
+copied config is the source one verbatim, so `dist/` needs its own `queue/`
+and `history/` beside `dist/app/` and `dist/server/`.
+
+### Brand assets
+
+`pic/` holds the originals; `app/web/assets/` holds the copies the UI actually
+loads, and `pic/logo-rounded.ico` is what both `--icon` flags point at.
+
+| File | Used by | Notes |
+|---|---|---|
+| `app/web/assets/bobi-logo-white.png` | The sidebar wordmark, dark theme | 532×190, transparent background. Both wordmarks are always loaded and the theme picks one in CSS, so switching theme never waits on a download and the right mark is painted on the first frame |
+| `app/web/assets/bobi-logo-black.png` | The sidebar wordmark, light theme | The same artwork in black. Neither file is tinted or filtered in CSS — a knocked-out logo loses the weight the artwork was drawn with |
+| `app/web/assets/favicon-rounded-64.ico` | Browser tab in web mode | |
+| `app/web/assets/logo-rounded-512.png` | `apple-touch-icon` — web mode saved to a phone's home screen | |
+| `pic/logo-rounded.ico` | Both executables' `--icon` | Generated from `logo-rounded-512.png` at 16/24/32/48/64/128/256 |
+
+The `.ico` is **committed, not generated at build time.** Deriving it needs
+Pillow, and the standing rule is that this project builds with the standard
+library plus PyWebview. If you replace the logo, regenerate it once by hand:
+
+```python
+from PIL import Image
+Image.open("pic/logo-rounded-512.png").convert("RGBA").save(
+    "pic/logo-rounded.ico",
+    sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+```
+
+256 is the ceiling: an ICO directory entry stores each side in a single byte,
+so 512 has no representation in the format at all.
 
 See `.github/skills/packaging/SKILL.md` for the gotchas that made each of
 those flags necessary (a bare `--add-data` doesn't survive a custom

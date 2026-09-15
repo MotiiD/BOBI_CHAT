@@ -188,6 +188,134 @@ class TestModeNormalisation(unittest.TestCase):
         self.assertEqual([m["name"] for m in modes], ["Good"])
 
 
+class TestEditedTurn(ServerTestCase):
+    """`edit_of` unwinds context window 2 to the turn being replaced.
+
+    The app throws away the same stretch of its own transcript. If these two
+    disagreed, the user would be reading one conversation while the model was
+    answering a different one.
+    """
+
+    def _turn(self, client, request_id, prompt, edit_of=None):
+        request = self.request(prompt=prompt)
+        request["request_id"] = request_id
+        if edit_of is not None:
+            request["edit_of"] = edit_of
+        return server_main.handle_request(request, self.store, client)
+
+    def _conversation(self, client):
+        self._turn(client, "req-1", "question 1")
+        self._turn(client, "req-2", "question 2")
+        self._turn(client, "req-3", "question 3")
+
+    def test_context_messages_carry_their_request_id(self):
+        client = FakeClient("a", "b", "c")
+        self._conversation(client)
+
+        context = self.store.load("sess-1")
+        self.assertEqual(
+            [m["request_id"] for m in context["messages"]],
+            ["req-1", "req-1", "req-2", "req-2", "req-3", "req-3"],
+        )
+
+    def test_the_replaced_turn_and_everything_after_it_are_dropped(self):
+        client = FakeClient("a", "b", "c", "d")
+        self._conversation(client)
+        self._turn(client, "req-4", "question 2, reworded", edit_of="req-2")
+
+        context = self.store.load("sess-1")
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context["messages"]],
+            [
+                ("user", "question 1"),
+                ("assistant", "a"),
+                ("user", "question 2, reworded"),
+                ("assistant", "d"),
+            ],
+        )
+
+    def test_the_model_never_sees_the_wording_that_was_replaced(self):
+        client = FakeClient("a", "b", "c", "d")
+        self._conversation(client)
+        self._turn(client, "req-4", "question 2, reworded", edit_of="req-2")
+
+        sent = [m["content"] for m in client.calls[-1]]
+        self.assertIn("question 2, reworded", sent)
+        self.assertNotIn("question 2", sent)
+        self.assertNotIn("question 3", sent)
+        self.assertNotIn("b", sent)
+        self.assertNotIn("c", sent)
+
+    def test_an_ordinary_turn_unwinds_nothing(self):
+        client = FakeClient("a", "b", "c", "d")
+        self._conversation(client)
+        self._turn(client, "req-4", "question 4")
+
+        context = self.store.load("sess-1")
+        self.assertEqual(len(context["messages"]), 8)
+
+    def test_an_empty_edit_of_unwinds_nothing(self):
+        # What the app sends on every ordinary turn.
+        client = FakeClient("a", "b", "c", "d")
+        self._conversation(client)
+        self._turn(client, "req-4", "question 4", edit_of="")
+
+        context = self.store.load("sess-1")
+        self.assertEqual(len(context["messages"]), 8)
+
+    def test_an_unknown_edit_of_still_answers(self):
+        # The named turn may have been evicted into the summary long ago.
+        # Nothing downstream of it is in the window either, so the edit must
+        # go through rather than fail.
+        client = FakeClient("a", "b")
+        self._turn(client, "req-1", "question 1")
+        result = self._turn(client, "req-2", "reworded", edit_of="req-gone")
+
+        self.assertEqual(result["status"], "ok")
+        context = self.store.load("sess-1")
+        self.assertEqual(len(context["messages"]), 4)
+
+    def test_a_retried_turn_is_not_asked_twice(self):
+        # A failed call keeps the user turn on purpose, so the question is not
+        # lost. Resending it under `edit_of` is what stops it being appended a
+        # second time and shown to the model as two identical turns in a row.
+        client = FakeClient(LLMError("network", "down"), "the reply")
+        self._turn(client, "req-1", "ask me")
+
+        context = self.store.load("sess-1")
+        self.assertEqual([m["role"] for m in context["messages"]], ["user"])
+
+        self._turn(client, "req-2", "ask me", edit_of="req-1")
+
+        context = self.store.load("sess-1")
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context["messages"]],
+            [("user", "ask me"), ("assistant", "the reply")],
+        )
+
+    def test_editing_the_first_turn_leaves_one_exchange(self):
+        client = FakeClient("a", "b", "c", "d")
+        self._conversation(client)
+        self._turn(client, "req-4", "a different opening", edit_of="req-1")
+
+        context = self.store.load("sess-1")
+        self.assertEqual(
+            [m["content"] for m in context["messages"]], ["a different opening", "d"]
+        )
+
+    def test_other_sessions_are_untouched(self):
+        client = FakeClient("a", "b", "c")
+        self._turn(client, "req-1", "question 1")
+
+        other = self.request(prompt="elsewhere", session_id="sess-2")
+        other["request_id"] = "req-2"
+        server_main.handle_request(other, self.store, client)
+
+        self._turn(client, "req-3", "reworded", edit_of="req-1")
+
+        self.assertEqual(len(self.store.load("sess-2")["messages"]), 2)
+
+
 class TestFailurePath(ServerTestCase):
     def test_failure_returns_an_error_box(self):
         client = FakeClient(LLMError("timeout", "took too long"))

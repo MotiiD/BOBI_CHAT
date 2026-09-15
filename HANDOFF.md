@@ -1,6 +1,6 @@
 # BOBI-BOT — Handoff
 
-**For the agent picking this up.** Tasks 1, 4, 6 and 8–11 below are done — the
+**For the agent picking this up.** Tasks 1, 4, 6 and 8–12 below are done — the
 LLM is wired, the UI has been run and fixed, both halves package into
 executables, the app now runs as *either* a desktop window or a LAN web server
 with per-person profiles, and the answer rendering and light theme have been
@@ -12,13 +12,13 @@ states what "done" means and how to prove it.
 ## 0. Orientation — do this first, it is 15 minutes
 
 ```
-python -m unittest discover -s tests      # 228 tests, must be green before you touch anything
+python -m unittest discover -s tests      # 271 tests, must be green before you touch anything
 python server/main.py                     # terminal 1
 python app/main.py                        # terminal 2  (needs: pip install pywebview)
 ```
 
-What that second command opens depends on `"mode"` in `app/config.json`:
-`"app"` (the default) is the desktop window, `"web"` is an HTTP server with no
+What that second command opens depends on `"web_mode"` in `app/config.json`:
+`false` (the default) is the desktop window, `true` is an HTTP server with no
 window at all — browsers on the network are the UI. See Task 8.
 
 Read, in this order:
@@ -48,8 +48,9 @@ Breaking one of these produces a bug that surfaces far from its cause.
 | A failed LLM call is never stored as an assistant turn | It gets replayed to the model on every later turn as though it said it |
 | `textContent`, never `innerHTML` | Block content is model output |
 | History never crosses the queue | The server owns context window 2; the app must not get a vote |
-| `app.js` picks its transport from **`location.protocol`**, never by probing for `window.pywebview` | pywebview injects its bridge *after* page scripts run, with a wholesale `window.pywebview = {...}`. Probing for it inside the app always misses, and the failure is silent — see Task 11 |
+| `app.js` reads its transport from **`window.BOBI_REMOTE`, set by `transport.js`** — never inferred | Both inferences that were tried are wrong inside the app: `window.pywebview` does not exist at parse time, and `location.protocol` is `http:`, not `file:`, because pywebview serves a local path from its own BottleServer. See Task 12 |
 | A profile's id **is** the `client_id` it sends | That is the entire isolation mechanism in web mode; the queue's existing routing does the rest |
+| Profiles belong to web mode. **The window never creates, lists, or shows one** | The window is single-user by definition; anything profile-shaped in `app.js` must stay behind `REMOTE` |
 | Both themes stack surfaces in the same order (sidebar below the page, raised above, code below) | A theme that inverts one turns its own cards into holes — see Task 10 |
 
 If the API document forces you to break one of these, stop and say so. It means
@@ -216,17 +217,26 @@ Low priority. It is a slow leak, not a bug.
 
 ## Task 8 — Two run modes, and profiles in web mode ✅ Done
 
-`"mode"` in `app/config.json` decides what `app/main.py` becomes. The two are
-**exclusive**: one process is either a window or a server, never both. Running
-both at once used to mean two servers fighting over one port, and a desktop
-window quietly serving the LAN is not something anyone should get by accident.
+`"web_mode"` (a boolean) in `app/config.json` decides what `app/main.py`
+becomes. The two are **exclusive**: one process is either a window or a
+server, never both. Running both at once used to mean two servers fighting
+over one port, and a desktop window quietly serving the LAN is not something
+anyone should get by accident.
 
-| | `"mode": "app"` | `"mode": "web"` |
+| | `"web_mode": false` | `"web_mode": true` |
 |---|---|---|
 | Opens | A desktop window | Nothing — an HTTP server on `web.host:web.port` |
 | Transport | pywebview `js_api` bridge | `POST /api/<method>` as JSON |
-| History | One, from `client_id` | One **per profile** |
+| History | One, read straight from `history/` | One **per profile** |
+| Profiles | No — the window has one user | Yes, chosen in the UI |
 | Stops with | Closing the window | Ctrl+C |
+
+Two ways this setting can go wrong silently, both refused at startup instead:
+a **non-boolean** (`"false"` is a *true* string in Python, which would serve
+the LAN because of a pair of quotes), and a config still carrying the old
+`"mode": "app"/"web"` string, which would read as "web_mode absent, so false"
+and start the wrong half without a word. Both are `_fatal` with a message
+saying what to write.
 
 **Web mode is unauthenticated on purpose.** The owner asked for it: any host
 that can reach the port can use it, read every profile's chats, and spend LLM
@@ -240,19 +250,21 @@ encodings and `text/plain`, never JSON, which needs a preflight this server
 does not answer. It costs the real UI nothing and closes the only door a
 tokenless server leaves open. `test_non_json_content_type_is_refused` pins it.
 
-**Profiles** (`app/profiles.py`) exist because a server on a network has more
-than one user while a desktop window has exactly one. Each profile gets its own
-history folder *and its own `client_id`* — and that second half is why nothing
-in the message contract had to change. The server already echoes `client_id`
-back on every response and each `Api` already ignored replies that were not its
-own; a profile is simply another client. The browser picks one on first visit
-and remembers it; "Switch" in the sidebar changes it.
+**Profiles** (`app/profiles.py`) are **web mode only** — a server on a network
+has more than one user while a desktop window has exactly one. The window
+never touches the registry: it reads its chats straight out of `history/` by
+`client_id`, exactly as it always did. Each profile gets its own history
+folder *and its own `client_id`* — and that second half is why nothing in the
+message contract had to change. The server already echoes `client_id` back on
+every response and each `Api` already ignored replies that were not its own; a
+profile is simply another client. The browser picks one on first visit and
+remembers it; "Switch" in the sidebar changes it.
 
-```
-history/
-  profiles.json                     the registry
-  <profile-id>/<session-id>.json    that profile's chats
-```
+Both histories share one tree and stay invisible to each other: `profiles.json`
+and the per-profile folders are not session files, so the window skips them,
+and the window's own transcripts sit in the root, which is nobody's profile.
+`TestTheTwoHistoriesCoexist` in `tests/test_modes.py` pins it in both
+directions.
 
 ### Still true, still worth knowing
 
@@ -323,12 +335,12 @@ Three defects found by running the thing rather than by reading it:
    transport by probing `window.pywebview` at parse time, but pywebview injects
    that object *after* page scripts run (`webview/js/api.js` line 1 is a
    wholesale assignment) and only then fires `pywebviewready`. So the window
-   installed the browser shim over a `file://` page where a relative `fetch`
-   has no origin, boot died on the first null answer before the poll loops
-   started, and the status line froze on the `"connecting…"` that ships in
-   `index.html`. A working bridge sat unused a metre away. The scheme decides
-   it now; see the rules table above. Boot also starts its poll loops *first*
-   and reports a dead bridge instead of freezing.
+   installed the browser shim, boot died on the first null answer before the
+   poll loops started, and the status line froze on the `"connecting…"` that
+   ships in `index.html`. A working bridge sat unused a metre away. Boot also
+   starts its poll loops *first* now and reports a dead bridge instead of
+   freezing. (The fix at the time was `location.protocol` — **that turned out
+   to be wrong too**; see Task 12 for the real fix and why.)
 2. **A body of arbitrary bytes killed the handler thread.** `json.loads` on
    bytes raises `UnicodeDecodeError`, which is **not** a `JSONDecodeError`, so
    the `except` missed it and the caller got a dropped connection with no
@@ -349,6 +361,63 @@ these passed type checks and unit tests while being visibly broken.
 
 ---
 
+## Task 12 — The transport check needed a third try ✅ Done
+
+`location.protocol === "http:"` (Task 11's fix) shipped, passed the suite, and
+was still wrong: it classified the desktop window as a browser tab. Symptom —
+the profile picker opened *inside the app*, and its Create button did nothing.
+
+**Why.** `webview.create_window()` does not load a `file://` URL for a local
+path. `create_window()` (see `webview/__init__.py`) checks `is_local_url()`
+and, for anything that is not already `http(s)://`/`file://`, starts its own
+`BottleServer` and loads the page from **`http://127.0.0.1:<random port>`**.
+Confirmed by opening a real window and reading `location.href` from inside it
+— `http://127.0.0.1:46614/index.html`, not `file://…`. So `location.protocol`
+inside the app is `http:`, identical to a browser tab reaching `remote_server.py`.
+Two different inference strategies, two different silent failures, in opposite
+directions.
+
+**The fix does not infer anything.** `app/web/transport.js`, loaded just
+before `app.js`, sets `window.BOBI_REMOTE`. The file **on disk** — what
+pywebview's BottleServer serves the window — says `false`. `remote_server.py`
+intercepts `GET /transport.js` and answers with a generated `true` instead of
+serving that file, `Cache-Control: no-store` so a browser never caches the
+wrong answer across the two roles. A marker served by whoever is actually
+serving the page cannot be fooled by either inference that failed before.
+`app.js` now reads `const REMOTE = window.BOBI_REMOTE === true`.
+
+**Verified against the real window**, not a simulation of one — every check
+before this one had been a hand-built stand-in for pywebview, which is exactly
+the gap both bugs lived in:
+
+```
+location           : http://127.0.0.1:45603/index.html
+BOBI_REMOTE         : false
+has_native_bridge   : true
+picker_visible      : false
+status_text         : "connected"
+```
+
+**Also reverted in the same pass:** a same-turn detour that let `app/config.json`
+pin the window to one profile by name (`"profile": "Matvey"`) had briefly
+existed and was explicitly asked to be removed — **profiles are web mode's,
+full stop.** `app_mode_api()`, `Profiles.find()`/`.resolve()`, `Api.profile_name`,
+the `"profile"` config key, and the sidebar's profile row inside the window are
+all gone again. If a future task revisits "the window and a phone share one
+history," start from `git log -p -- app/profiles.py` around this task rather
+than reintroducing it from scratch — the lookup-by-name logic (case-insensitive,
+create-if-missing) is still correct, it was only the *surface* that was
+unwanted.
+
+### Done when
+
+`tests/test_remote_server.py::TestTransportMarker` (4 tests: this server
+answers `true`, the on-disk file is never served by it, `Content-Type` is
+`javascript`, `Cache-Control: no-store`) passes, and a real `webview.create_window()`
+window shows no profile picker and a working "connected" status.
+
+---
+
 ## Definition of done for the whole project
 
 - [x] Task 1 — real LLM wired.
@@ -358,11 +427,12 @@ these passed type checks and unit tests while being visibly broken.
 - [x] Task 9 — lists and tables as typed blocks.
 - [x] Task 10 — light theme rebuilt.
 - [x] Task 11 — transport and heartbeat robustness.
+- [x] Task 12 — transport marker replaces both failed inferences; profiles reverted out of app mode.
 - [ ] Task 2 — real tokenizer.
 - [ ] Task 3 — real summarization on eviction.
 - [ ] Task 5 — cap prompt length.
 - [ ] Task 7 — sweep responses for dead clients *(optional)*.
-- [x] `python -m unittest discover -s tests` green (228 tests).
+- [x] `python -m unittest discover -s tests` green (271 tests).
 - [x] Web mode driven for real: two profiles, separate histories, separate
       `client_id`s in the queue, neither seeing the other's chats.
 - [x] Two terminals, real model, a multi-turn conversation that demonstrably

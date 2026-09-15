@@ -34,12 +34,32 @@ Written by the app into `queue/requests/{request_id}.json`.
   "prompt":     "string",        // the user's message -- THIS TURN ONLY
   "model":      "string",        // optional; "" means the server's default
   "mode":       "string",        // optional; a mode NAME, never a prompt
+  "edit_of":    "string",        // optional; a request_id this turn replaces
   "created_at": "ISO-8601 UTC"   // "2024-01-01T00:00:00Z"
 }
 ```
 
 There is no `history` field and there must never be one. See
 [Session model](#session-model).
+
+`edit_of` is the one field that reaches backwards. It names an **earlier
+request_id in the same session** whose turn this one replaces, and the server
+drops that turn and everything after it from context window 2 before adding
+this one (`ContextStore.truncate_from`). Two things send it:
+
+- **Editing a question** — the user rewords something said halfway up the
+  conversation. Everything downstream was an answer to wording nobody is using
+  any more, and the app throws away the same stretch of its own transcript, so
+  the two windows stay in step.
+- **Retrying a failed turn** — a failed LLM call keeps the user turn in context
+  window 2 on purpose, so the question is not lost. Resending without
+  `edit_of` would append it a second time and show the model the same question
+  twice in a row.
+
+It is still not history. The app names one of *its own* turns and gets no say
+in what the model is shown beyond that. An unknown id truncates nothing and
+must still be answered — the named turn has usually been evicted into the
+summary, and nothing downstream of it is in the window either.
 
 `model` and `mode` carry **names the server advertised**, never values the app
 invented. The server validates both against its own config
@@ -120,6 +140,9 @@ renamed or misnamed file cannot deliver a reply to the wrong window.
    with no reply leaves the UI waiting on something that is never coming.
 7. The app never deletes a response addressed to another `client_id`. It is
    another instance's mail.
+8. `edit_of` is `""` on an ordinary turn, and an unknown id is never an error.
+   A missing key means the same thing — a request written by a build from
+   before the field existed still has to be answered.
 
 ## Session model
 

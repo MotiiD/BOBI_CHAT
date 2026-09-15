@@ -4,6 +4,12 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BOBI</title>
+  <!-- The .ico carries the small sizes Windows and the browser tab want; the
+       512 PNG is what a phone uses when web mode gets saved to a home screen.
+       The desktop window has no tab to put either in -- its icon comes from
+       the executable (see the PyInstaller --icon flag). -->
+  <link rel="icon" href="assets/favicon-rounded-64.ico" sizes="any">
+  <link rel="apple-touch-icon" href="assets/logo-rounded-512.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -11,7 +17,17 @@
 
     <aside id="sidebar">
       <div class="sidebar-head">
-        <div class="brand">BOBI</div>
+        <!-- One wordmark per theme, both shipped, swapped in CSS rather than
+             in script: the theme is already an attribute on <html>, so the
+             correct one is painted on the first frame instead of flipping
+             after boot. The hidden one is display:none, which keeps it out of
+             the accessibility tree too, so "BOBI" is announced once. -->
+        <div class="brand">
+          <img class="brand-for-dark" src="assets/bobi-logo-white.png"
+               alt="BOBI" width="532" height="190">
+          <img class="brand-for-light" src="assets/bobi-logo-black.png"
+               alt="BOBI" width="532" height="190">
+        </div>
         <button id="new-chat" class="icon-btn" title="New chat (Ctrl+N)">+</button>
       </div>
 
@@ -95,6 +111,24 @@
     </div>
   </div>
 
+  <!-- Asked before anything irreversible. window.confirm() used to do this
+       job, but a native modal blocks the webview's whole script thread, and
+       inside the desktop window it can be suppressed outright -- which turns
+       "are you sure?" into a chat deleted without a question. -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-box modal-confirm" role="alertdialog" aria-modal="true"
+         aria-labelledby="confirm-title" aria-describedby="confirm-body">
+      <h2 id="confirm-title">Are you sure?</h2>
+      <p id="confirm-body" class="modal-sub" dir="auto"></p>
+      <div class="modal-actions">
+        <button id="confirm-cancel" type="button" class="btn-quiet">Cancel</button>
+        <button id="confirm-ok" type="button" class="btn-danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Must come first: app.js reads the flag it sets. See transport.js. -->
+  <script src="transport.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
