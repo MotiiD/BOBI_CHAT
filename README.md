@@ -278,6 +278,7 @@ Then fill in the `llm` block of `server/config.json`:
 ```jsonc
 "llm": {
   "enabled": true,
+  "use_openai_api": false,       // true sends through the `openai` package instead
   "endpoint": "http://llm.internal.example:8000/v1/chat/completions",
   "model": "the-model-name",
   "api_key": "",                 // leave empty
@@ -300,6 +301,27 @@ Until `enabled` is true and `endpoint` is filled in, `make_client()` returns
 `None` and the server answers with the stub. That is deliberate: a fresh clone
 runs end-to-end, and every test except the client's own runs without a model.
 
+### Regular request, or the `openai` package?
+
+`use_openai_api` picks the transport, not the wire shape — both clients speak
+the same OpenAI Chat Completions request either way; the default one just
+builds it by hand.
+
+| | `false` (default) | `true` |
+|---|---|---|
+| Sends the request via | `http.client`, standard library, no install | the official `openai` package |
+| Needs installed | nothing beyond `pywebview` | `pip install openai` |
+| The two `ADAPTER` methods (below) | apply | **do not** — the SDK always sends/expects the strict OpenAI shape |
+
+Leave it `false` unless you have a specific reason to want the real client —
+an endpoint that behaves differently for the SDK's own user agent, say, or
+simply preferring to depend on it. It is not installed by
+`requirements.txt`, on purpose: a config that never turns this on must still
+run the server on a bare Python install, same as before this option existed.
+`make_client()` raises a clear, one-line error at startup — not a stack trace
+mid-conversation — if it is on and the package is missing, or if the value is
+anything other than a real `true`/`false`.
+
 The full implementation contract — including worked examples for Ollama,
 Anthropic-style and single-prompt APIs, the retry rules and what not to touch —
 is in [`.github/skills/llm-api/SKILL.md`](.github/skills/llm-api/SKILL.md).
@@ -309,6 +331,10 @@ is in [`.github/skills/llm-api/SKILL.md`](.github/skills/llm-api/SKILL.md).
 Retried: connection failures, 429, and 5xx. Not retried: read timeouts (the
 model being slow is not transient, and retrying doubles the user's wait), 4xx
 other than 429, and auth failures. `Retry-After` is honoured, capped at 30s.
+The same rules apply whichever client is sending the request — retries,
+backoff and error classification are owned by this project either way, never
+handed off to the `openai` package's own (it is constructed with its retries
+disabled for exactly this reason).
 
 ## Identity model
 
@@ -376,7 +402,7 @@ pip install pywebview pyinstaller
 python -m PyInstaller --name BOBI --onefile --windowed --icon "<absolute-path>/pic/logo-rounded.ico" --paths app --paths contract --add-data "<absolute-path>/app/web;web" --distpath dist/app --workpath build/app --specpath build/app app/main.py
 cp app/config.json dist/app/config.json
 
-python -m PyInstaller --name BOBI-SERVER --onefile --console --icon "<absolute-path>/pic/logo-rounded.ico" --paths server --paths contract --distpath dist/server --workpath build/server --specpath build/server server/main.py
+python -m PyInstaller --name BOBI-SERVER --onefile --console --icon "<absolute-path>/pic/logo-rounded.ico" --exclude-module openai --exclude-module httpx2 --paths server --paths contract --distpath dist/server --workpath build/server --specpath build/server server/main.py
 cp server/config.json dist/server/config.json
 ```
 

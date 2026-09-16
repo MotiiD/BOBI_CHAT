@@ -1,7 +1,8 @@
 # BOBI-BOT — Handoff
 
-**For the agent picking this up.** Tasks 1, 4, 6 and 8–12 below are done — the
-LLM is wired, the UI has been run and fixed, both halves package into
+**For the agent picking this up.** Tasks 1, 4, 6 and 8–13 below are done — the
+LLM is wired (with a second, opt-in client that sends through the real
+`openai` package), the UI has been run and fixed, both halves package into
 executables, the app now runs as *either* a desktop window or a LAN web server
 with per-person profiles, and the answer rendering and light theme have been
 rebuilt. What's left is Tasks 2, 3, 5 and the optional Task 7. Each task still
@@ -12,7 +13,7 @@ states what "done" means and how to prove it.
 ## 0. Orientation — do this first, it is 15 minutes
 
 ```
-python -m unittest discover -s tests      # 274 tests, must be green before you touch anything
+python -m unittest discover -s tests      # 297 tests, must be green before you touch anything
 python server/main.py                     # terminal 1
 python app/main.py                        # terminal 2  (needs: pip install pywebview)
 ```
@@ -41,7 +42,7 @@ Breaking one of these produces a bug that surfaces far from its cause.
 
 | Rule | Why |
 |---|---|
-| Standard library only; PyWebview is the single dependency | Ask the owner before adding a second one |
+| Standard library only; PyWebview is the single *required* dependency | Ask the owner before adding another one. `openai` is the one exception (Task 13) — owner-requested, lazily imported, opt-in, `false` by default; that pattern is the template if a future dependency needs the same treatment |
 | Every JSON write is `.tmp` then `os.replace` | No half-written file is ever read |
 | Routing reads `client_id` / `request_id` from **inside** the JSON | Filenames are a convenience, not an address |
 | Every claimed request gets a response | A claimed request with no reply leaves the UI waiting forever |
@@ -425,6 +426,63 @@ window shows no profile picker and a working "connected" status.
 
 ---
 
+## Task 13 — A second LLM client, through the `openai` package ✅ Done
+
+Explicitly requested by the owner: `server/config.json`'s `llm.use_openai_api`
+(a boolean, default `false`) picks between `LLMClient` (the existing
+hand-rolled `http.client` request — unchanged, still the default) and a new
+`OpenAIClient` that sends the identical OpenAI Chat Completions request
+through the real `openai` package. Full detail in `.github/skills/llm-api/
+SKILL.md`, "The two clients" — this is the short version.
+
+**This is the project's first real dependency exception**, and the rules
+table at the top of this file was updated to say so explicitly. The `pip
+install openai`/`httpx2` import is lazy — `_import_openai_sdk()`, called only
+from `OpenAIClient.__init__` — so `requirements.txt`'s standing claim ("the
+server needs NOTHING from this file") stays literally true for anyone who
+leaves the flag at its default. `openai` is documented, not added to
+`requirements.txt`, for the same reason.
+
+**The two clients differ in transport only, not in wire shape** — both speak
+OpenAI's Chat Completions format; `OpenAIClient` just sends it through the SDK
+instead of by hand. One real consequence: `OpenAIClient` has **no** adapter.
+`build_payload`/`extract_text` — the whole point of `LLMClient` existing —
+apply to `LLMClient` only. Turning `use_openai_api` on against a non-OpenAI
+API does not work; that was true before this task and stays true, now stated
+loudly in three places (module docstring, skill, README) since it is the one
+way to misuse this feature.
+
+**Retries stay owned by this project**, not handed to the SDK
+(`max_retries=0` on the constructed client) — otherwise its own retry loop
+would run uncoordinated on top of this project's, doubling waits and ignoring
+`MAX_RETRY_AFTER`. This required reconstructing `LLMClient`'s connect-phase-
+vs-read-phase distinction (the doc comment at the top of `llm_client.py`:
+"a connect timeout means the server is down, a read timeout means the model
+is slow — retry the first, be patient with the second") from an SDK that
+collapses both into one exception type. It turned out to be reconstructable:
+httpx chains the original exception onto `__cause__` (PEP 3134) and names its
+timeout subclasses by phase (`ConnectTimeout`/`ReadTimeout`/etc.) —
+**verified against a real local server for both phases** before
+`OpenAIClient._phase()` was written to rely on it, not assumed from memory of
+an older SDK version. If a future `openai` release changes this exception
+shape, that verification script is worth re-running before trusting the code
+again — it is not preserved in the repo, but the method it exists to justify
+is short and the reasoning is in its docstring.
+
+### Done when
+
+`tests/test_llm_client.py` passes both ways: with `openai` installed
+(`OpenAIClientHappyPath`/`Retry`/`BadResponses`/`Network`/`Secrets`,
+`TestOpenAIClientEndpointTrimming`, and the `make_client()` wiring tests all
+run for real against a local HTTP server, the same style as `LLMClient`'s own
+26), and with it **not** installed (`@unittest.skipUnless(HAVE_OPENAI, ...)`
+skips exactly those and nothing else fails) — checked explicitly with
+`mock.patch.dict(sys.modules, {"openai": None})` around a full suite run
+rather than by uninstalling the package, so the check means the same thing on
+every machine. `python -m unittest discover -s tests` was 297 either way.
+
+---
+
 ## Definition of done for the whole project
 
 - [x] Task 1 — real LLM wired.
@@ -435,11 +493,12 @@ window shows no profile picker and a working "connected" status.
 - [x] Task 10 — light theme rebuilt.
 - [x] Task 11 — transport and heartbeat robustness.
 - [x] Task 12 — transport marker replaces both failed inferences; profiles reverted out of app mode.
+- [x] Task 13 — `OpenAIClient`, opt-in via `llm.use_openai_api`, same retry/error contract as `LLMClient`.
 - [ ] Task 2 — real tokenizer.
 - [ ] Task 3 — real summarization on eviction.
 - [ ] Task 5 — cap prompt length.
 - [ ] Task 7 — sweep responses for dead clients *(optional)*.
-- [x] `python -m unittest discover -s tests` green (274 tests).
+- [x] `python -m unittest discover -s tests` green (297 tests).
 - [x] Web mode driven for real: two profiles, separate histories, separate
       `client_id`s in the queue, neither seeing the other's chats.
 - [x] Two terminals, real model, a multi-turn conversation that demonstrably

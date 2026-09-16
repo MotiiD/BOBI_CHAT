@@ -19,6 +19,7 @@ python -m PyInstaller --name BOBI --onefile --windowed \
 
 python -m PyInstaller --name BOBI-SERVER --onefile --console \
   --icon "<absolute-path-to-repo>/pic/logo-rounded.ico" \
+  --exclude-module openai --exclude-module httpx2 \
   --paths server --paths contract \
   --distpath dist/server --workpath build/server --specpath build/server \
   server/main.py
@@ -156,7 +157,36 @@ the default `--contents-directory` puts data files in an `_internal/`
 subfolder rather than next to the exe, which changes what `_bundle_dir()`
 needs to return.
 
-### 9. Running the wrong Python
+### 9. A `pip install openai` on the build machine adds ~32 MB to the server exe
+
+`server/llm_client.py` imports `openai`/`httpx2` **lazily**, inside
+`OpenAIClient.__init__`, specifically so a server whose config leaves
+`use_openai_api` at its default (`false`) can run without either installed.
+That laziness protects the *running* server, not the *build*: PyInstaller's
+analyzer finds `import openai` by scanning the source with AST, not by
+tracing which code paths actually execute, so if the package happens to be
+importable in whichever environment runs PyInstaller, it gets bundled
+whether or not anything in the config would ever reach it.
+
+Measured on this repo: **8.4 MB without `openai` installed on the build
+machine, 39.6 MB with it** — a real, non-obvious 4-5x jump depending purely on
+what some earlier `pip install` left lying around in that Python environment,
+not on anything in `server/config.json`. The build command's own
+`.vscode/tasks.json` "PyInstaller: Build Server" task carries the fix:
+
+```
+--exclude-module openai --exclude-module httpx2
+```
+
+Safe to leave in unconditionally -- harmless (PyInstaller has nothing to
+exclude) when the package is not installed on the build machine, and it makes
+the exe's size a property of `server/`'s actual code rather than an accident
+of the build machine's site-packages. **Remove both flags only if you
+deliberately want a self-contained exe that can do `use_openai_api: true`
+without a separate Python + `pip install openai` on the machine it runs on**
+-- that is a legitimate, different goal, just not the default one.
+
+### 10. Running the wrong Python
 
 If more than one Python install exists on a machine, `pip install <pkg>`
 and `pyinstaller` on `PATH` can silently resolve to *different* interpreters

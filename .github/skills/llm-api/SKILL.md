@@ -11,7 +11,7 @@ Any task that wires BOBI-BOT to the real company LLM, or that touches
 The HTTP client is **already written and tested** in `server/llm_client.py`:
 connection handling, separate connect/read timeouts, retry with backoff,
 `Retry-After`, error classification, key redaction, and the failure path that
-refuses to poison the conversation context. 26 tests cover it against a real
+refuses to poison the conversation context. Tests cover it against a real
 local HTTP server (`tests/test_llm_client.py`).
 
 What is **not** written is the request/response *shape*, because that is
@@ -23,6 +23,67 @@ So the job is not "write an LLM client". The job is:
 > Add tests that pin the real shape. Do not touch anything else.
 
 Anything beyond that is a change to working, tested code and needs a reason.
+
+This whole checklist is about `LLMClient`, the default. There is a second
+client, `OpenAIClient`, that sends the same request through the official
+`openai` package instead of by hand — see "The two clients" below before
+assuming you need to write an adapter at all; if the local API is genuinely
+OpenAI-shaped, flipping one config flag may be all this task needs.
+
+---
+
+## The two clients
+
+`llm.use_openai_api` in `server/config.json` chooses which of two classes
+`make_client()` builds. Both implement the same interface (`.complete(messages,
+model=None)`, `.endpoint`, `.model`) and the same retry/backoff/error-kind
+contract, so nothing outside `llm_client.py` needs to know or care which one
+it is holding.
+
+| | `LLMClient` (`use_openai_api: false`, the default) | `OpenAIClient` (`use_openai_api: true`) |
+|---|---|---|
+| Transport | `http.client`, hand-rolled, standard library only | the official `openai` package |
+| Needs installed | nothing extra | `pip install openai` |
+| Wire shape | whatever `build_payload`/`extract_text` produce | **fixed**: the SDK's own OpenAI Chat Completions request/response |
+| `build_payload` / `extract_text` (ADAPTER) | apply | **do not apply at all** |
+| `build_headers` | applies | ignored — the SDK sets `Authorization: Bearer <key>` itself |
+
+**The one thing to get right before reaching for `OpenAIClient`:** it has no
+adapter. If the local API needs `build_payload`/`extract_text` edited to
+match a non-OpenAI shape, `use_openai_api: true` will not work against it —
+the SDK always sends and expects its own fixed shape. Use `LLMClient` (the
+default) for anything that is not already OpenAI-shaped. `OpenAIClient` exists
+for the opposite case: the API already speaks OpenAI's shape (this project's
+own default endpoint does — Gemini's OpenAI-compatibility layer), and there is
+a reason to send it through the real client instead of the hand-rolled one —
+an endpoint that behaves differently for the SDK's own user agent, or an
+owner who would simply rather depend on it than trust a bespoke one.
+
+Both clients own their retries themselves; `OpenAIClient` is constructed with
+the SDK's own retries turned off (`max_retries=0`) so there is exactly one
+retry loop, with one backoff policy and one `MAX_RETRY_AFTER` cap, regardless
+of which client is running. See `OpenAIClient._phase()` in `llm_client.py` for
+how it reconstructs `LLMClient`'s connect-phase-vs-read-phase distinction from
+the SDK's exceptions (chained via `__cause__`) — verified against a real local
+server for both phases, not guessed at, before being relied on.
+
+`server/config.json`:
+
+```jsonc
+"llm": {
+  "enabled": true,
+  "use_openai_api": false,   // true = send via `pip install openai` instead
+  ...
+}
+```
+
+Must be a real boolean. `"false"` (the string) is *true* in Python, so a
+stray pair of quotes would silently switch transport; `make_client()` refuses
+anything that is not literally `true`/`false` with a startup error rather than
+guessing. If it is `true` and either the package is not installed or
+`api_key` is empty (the SDK, unlike `LLMClient`, refuses to start without
+one), that is also a clear `LLMError("config", ...)` at startup, never a
+crash mid-conversation.
 
 ---
 
@@ -38,6 +99,7 @@ Only the `llm` block and, if you want a model/mode picker, the top-level
 ```jsonc
 "llm": {
   "enabled": true,                 // false keeps the stub, useful while working
+  "use_openai_api": false,         // true = send via the `openai` package -- see above
   "endpoint": "http://llm.internal.example:8000/v1/chat/completions",
   "model": "the-model-name",       // the default; used when the app sends no model
   "models": ["the-model-name", "a-second-model"],  // optional; powers the app's picker
@@ -198,6 +260,8 @@ and far from its cause.
 | `make_client()` returns `None`, never raises, when unconfigured | A fresh clone must still run end-to-end against the stub |
 | `resolve_model()`/`resolve_mode()` never forward an unrecognised name | An unknown model is a 404 the user can't act on; an unknown mode must still get a working system prompt |
 | A mode's `system_prompt` never crosses the queue, only its `name` does | The app must not be able to inject arbitrary text into context window 2 |
+| `openai`/`httpx2` are imported only inside `OpenAIClient`, never at module load | `use_openai_api: false` (the default) must run with nothing beyond `pywebview` installed |
+| `OpenAIClient` is built with the SDK's own `max_retries=0` | One retry loop, one backoff policy, one `MAX_RETRY_AFTER` cap -- not two uncoordinated ones |
 
 ---
 

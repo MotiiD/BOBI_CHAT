@@ -11,3 +11,12 @@
 #     python -m pip install -r requirements.txt
 #
 pywebview>=5.0
+
+# Optional, server-side only, and NOT installed by the line above: needed
+# only if server/config.json sets llm.use_openai_api to true, which sends
+# requests through the official client instead of server/llm_client.py's own
+# hand-rolled one. Left out of this file on purpose -- everyone who leaves
+# that flag at its default (false) must still be able to run the server on a
+# bare Python install. See .github/skills/llm-api/SKILL.md.
+#
+#     python -m pip install openai
