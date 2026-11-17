@@ -46,6 +46,11 @@ RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 # a user staring at a chat window will tolerate; fail fast and let them retry.
 MAX_RETRY_AFTER = 30.0
 
+# Read timeout for the startup GET /models. Listing models is cheap; a provider
+# that cannot answer it in this long is not going to, and the server must not
+# sit at startup for a full chat read_timeout before it starts taking requests.
+MODELS_READ_TIMEOUT = 15.0
+
 
 class LLMError(Exception):
     """A failed LLM call, classified so the caller knows what to tell the user.
@@ -113,15 +118,11 @@ class LLMClient:
         if not self.endpoint:
             raise LLMError("config", "llm.endpoint is empty")
 
-        parsed = urllib.parse.urlsplit(self.endpoint)
-        if parsed.scheme not in ("http", "https"):
-            raise LLMError("config", f"unsupported scheme: {parsed.scheme!r}")
-        self._scheme = parsed.scheme
-        self._host = parsed.hostname
-        self._port = parsed.port
-        self._path = parsed.path or "/"
-        if parsed.query:
-            self._path += "?" + parsed.query
+        self._scheme, self._host, self._port, self._path = _split_url(self.endpoint)
+        self.models_endpoint = (
+            settings.get("models_endpoint") or ""
+        ).strip() or _models_url_from_endpoint(self.endpoint)
+        self._models_target = _split_url(self.models_endpoint)
 
     # -- ADAPTER: the only two methods that depend on your API --
 
@@ -183,9 +184,14 @@ class LLMClient:
 
     # -- Transport (should not need editing) --
 
-    def _connect(self):
-        """Open a connection, honouring connect and read timeouts separately."""
-        if self._scheme == "https":
+    def _connect(self, target=None, read_timeout=None):
+        """Open a connection, honouring connect and read timeouts separately.
+
+        `target` is a (scheme, host, port, path) tuple from _split_url(); the
+        chat endpoint when omitted.
+        """
+        scheme, host, port, _ = target or (self._scheme, self._host, self._port, None)
+        if scheme == "https":
             context = ssl.create_default_context()
             if not self.verify_tls:
                 # Internal deployments often use a self-signed certificate.
@@ -194,11 +200,11 @@ class LLMClient:
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
             conn = http.client.HTTPSConnection(
-                self._host, self._port, timeout=self.connect_timeout, context=context
+                host, port, timeout=self.connect_timeout, context=context
             )
         else:
             conn = http.client.HTTPConnection(
-                self._host, self._port, timeout=self.connect_timeout
+                host, port, timeout=self.connect_timeout
             )
 
         try:
@@ -206,10 +212,10 @@ class LLMClient:
         except (TimeoutError, socket.timeout):
             raise LLMError("network", f"connect timed out after {self.connect_timeout}s")
         except OSError as exc:
-            raise LLMError("network", f"cannot reach {self._host}: {exc}")
+            raise LLMError("network", f"cannot reach {host}: {exc}")
 
         # Connected. From here the model may think for a long time.
-        conn.sock.settimeout(self.read_timeout)
+        conn.sock.settimeout(read_timeout or self.read_timeout)
         return conn
 
     def _post(self, body, headers):
@@ -270,6 +276,37 @@ class LLMClient:
 
         raise LLMError("server", "retries exhausted")  # unreachable
 
+    def list_models(self):
+        """The model ids the provider says are available right now.
+
+        One GET to `models_endpoint` (by default the chat endpoint's base URL
+        plus `/models`, i.e. `.../v1/models`), expecting the OpenAI list shape:
+        {"object": "list", "data": [{"id": "...", "object": "model"}, ...]}.
+
+        Not retried: this runs once at startup and the caller falls back to the
+        configured list on any failure, so a retry loop would only delay the
+        server taking requests. Raises LLMError.
+        """
+        target = self._models_target
+        headers = self.build_headers()
+        headers.pop("Content-Type", None)  # a GET has no body to describe
+
+        conn = self._connect(target, read_timeout=min(self.read_timeout, MODELS_READ_TIMEOUT))
+        try:
+            conn.request("GET", target[3], headers=headers)
+            response = conn.getresponse()
+            status, raw = response.status, response.read()
+        except (TimeoutError, socket.timeout):
+            raise LLMError("timeout", "no model list within the timeout")
+        except (http.client.HTTPException, OSError) as exc:
+            raise LLMError("network", f"transport failed: {exc}")
+        finally:
+            conn.close()
+
+        if status != 200:
+            raise self._classify(status, raw)
+        return _model_ids(self._decode(raw))
+
     def _decode(self, raw):
         try:
             return json.loads(raw.decode("utf-8"))
@@ -302,6 +339,45 @@ def _classify_status(status, detail):
     if status in (400, 404, 405, 415, 422):
         return LLMError("request", detail or "request rejected", status)
     return LLMError("server", detail or "upstream error", status)
+
+
+def _split_url(url):
+    """(scheme, host, port, path-with-query) for http.client, or LLMError."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise LLMError("config", f"unsupported scheme: {parsed.scheme!r}")
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    return parsed.scheme, parsed.hostname, parsed.port, path
+
+
+def _models_url_from_endpoint(endpoint):
+    """Where the model list lives: the API base plus /models.
+
+    `http://host/v1/chat/completions` -> `http://host/v1/models`, the
+    OpenAI-compatible layout every provider this project targets uses. An API
+    laid out differently sets `llm.models_endpoint` instead.
+    """
+    return _base_url_from_endpoint(endpoint) + "/models"
+
+
+def _model_ids(payload):
+    """The `id` of every entry in an OpenAI-style model list, in order.
+
+    Entries without a usable id are skipped rather than failing the whole
+    list; a body that is not a list at all is `bad_response`.
+    """
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise LLMError("bad_response", f"model list has no 'data' array: {_shape(payload)}")
+
+    ids = []
+    for entry in data:
+        model_id = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(model_id, str) and model_id.strip() and model_id.strip() not in ids:
+            ids.append(model_id.strip())
+    return ids
 
 
 def _base_url_from_endpoint(endpoint):
@@ -515,6 +591,38 @@ class OpenAIClient:
             return _extract_openai_text(response)
 
         raise LLMError("server", "retries exhausted")  # unreachable
+
+    def list_models(self):
+        """Same contract as LLMClient.list_models(), through the SDK.
+
+        The SDK always lists from `base_url + /models`; `llm.models_endpoint`
+        is a LLMClient-only override, for the same reason the ADAPTER methods
+        are (see the class docstring).
+        """
+        timeout = self._httpx.Timeout(
+            min(self.read_timeout, MODELS_READ_TIMEOUT), connect=self.connect_timeout
+        )
+        try:
+            page = self._sdk.models.list(
+                timeout=timeout, extra_headers=self.extra_headers or None
+            )
+        except self._openai.APIStatusError as exc:
+            raise _classify_status(exc.status_code, self._redact(str(exc)[:300]))
+        except self._openai.APIConnectionError as exc:
+            if self._phase(exc) == "timeout":
+                raise LLMError("timeout", "no model list within the timeout")
+            raise LLMError(
+                "network", f"cannot reach {self.endpoint}: {self._redact(str(exc))}"
+            )
+        except self._openai.OpenAIError as exc:
+            raise LLMError("bad_response", self._redact(str(exc)[:300]))
+
+        entries = getattr(page, "data", None)
+        if not isinstance(entries, list):
+            raise LLMError("bad_response", "model list from the openai SDK has no data")
+        return _model_ids(
+            {"data": [{"id": getattr(entry, "id", None)} for entry in entries]}
+        )
 
 
 def _shape(payload):

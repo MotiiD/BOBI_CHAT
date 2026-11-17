@@ -30,6 +30,19 @@ def ok_body(text="hello there"):
     return json.dumps({"choices": [{"message": {"role": "assistant", "content": text}}]})
 
 
+def models_body(*ids):
+    """A GET /v1/models reply in the shape OpenAI-compatible providers send."""
+    return json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": i, "object": "model", "created": 12456446, "owned_by": "llm_some"}
+                for i in ids
+            ],
+        }
+    )
+
+
 class FakeLLM:
     """An HTTP server that replays a script of responses, one per request."""
 
@@ -39,6 +52,13 @@ class FakeLLM:
         server = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                server.received.append(
+                    {"headers": dict(self.headers), "body": None, "path": self.path,
+                     "method": "GET"}
+                )
+                self._reply()
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", 0))
                 raw = self.rfile.read(length)
@@ -47,9 +67,12 @@ class FakeLLM:
                         "headers": dict(self.headers),
                         "body": json.loads(raw or b"{}"),
                         "path": self.path,
+                        "method": "POST",
                     }
                 )
+                self._reply()
 
+            def _reply(self):
                 step = server.script.pop(0) if server.script else (200, ok_body(), {})
                 status, body, headers = step
                 if callable(body):
@@ -341,6 +364,63 @@ class TestMakeClient(unittest.TestCase):
             self.assertEqual(caught.exception.kind, "config")
 
 
+class TestListModels(ClientTestCase):
+    def test_returns_the_ids_in_order(self):
+        client = self.make([(200, models_body("gpt", "llama-3"), {})])
+        self.assertEqual(client.list_models(), ["gpt", "llama-3"])
+
+    def test_gets_v1_models_next_to_the_chat_endpoint(self):
+        client = self.make([(200, models_body("gpt"), {})])
+        client.list_models()
+        sent = self.server.received[0]
+        self.assertEqual(sent["method"], "GET")
+        self.assertEqual(sent["path"], "/v1/models")
+
+    def test_sends_auth_header(self):
+        client = self.make([(200, models_body("gpt"), {})])
+        client.list_models()
+        self.assertEqual(
+            _header(self.server.received[0]["headers"], "Authorization"),
+            "Bearer secret-key-123",
+        )
+
+    def test_models_endpoint_overrides_the_derived_url(self):
+        self.make([(200, models_body("gpt"), {})])
+        host, port = self.server.httpd.server_address[:2]
+        client = LLMClient(
+            {
+                "endpoint": self.server.url,
+                "models_endpoint": f"http://{host}:{port}/custom/list",
+            }
+        )
+        client.list_models()
+        self.assertEqual(self.server.received[0]["path"], "/custom/list")
+
+    def test_skips_entries_without_an_id_and_duplicates(self):
+        body = json.dumps({"data": [{"id": "a"}, {"object": "model"}, {"id": "a"}, "x", {"id": "b"}]})
+        client = self.make([(200, body, {})])
+        self.assertEqual(client.list_models(), ["a", "b"])
+
+    def test_not_a_list_is_bad_response(self):
+        client = self.make([(200, json.dumps({"object": "list"}), {})])
+        with self.assertRaises(LLMError) as caught:
+            client.list_models()
+        self.assertEqual(caught.exception.kind, "bad_response")
+
+    def test_http_error_is_classified_and_not_retried(self):
+        client = self.make([(401, "nope", {}), (200, models_body("gpt"), {})])
+        with self.assertRaises(LLMError) as caught:
+            client.list_models()
+        self.assertEqual(caught.exception.kind, "auth")
+        self.assertEqual(len(self.server.received), 1)
+
+
+class TestModelsUrl(unittest.TestCase):
+    def test_derived_from_the_chat_endpoint(self):
+        client = LLMClient({"endpoint": "https://llm.example/v1/chat/completions"})
+        self.assertEqual(client.models_endpoint, "https://llm.example/v1/models")
+
+
 def _header(headers, name):
     """Case-insensitive header lookup.
 
@@ -406,6 +486,19 @@ class TestOpenAIClientHappyPath(OpenAIClientTestCase):
         client = self.make([(200, ok_body(), {})])
         client.complete(MESSAGES, model="a-different-model")
         self.assertEqual(self.server.received[0]["body"]["model"], "a-different-model")
+
+
+class TestOpenAIClientListModels(OpenAIClientTestCase):
+    def test_returns_the_ids_from_v1_models(self):
+        client = self.make([(200, models_body("gpt", "llama-3"), {})])
+        self.assertEqual(client.list_models(), ["gpt", "llama-3"])
+        self.assertEqual(self.server.received[0]["path"], "/v1/models")
+
+    def test_http_error_is_classified(self):
+        client = self.make([(401, json.dumps({"error": "nope"}), {})])
+        with self.assertRaises(LLMError) as caught:
+            client.list_models()
+        self.assertEqual(caught.exception.kind, "auth")
 
 
 class TestOpenAIClientRetry(OpenAIClientTestCase):

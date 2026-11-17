@@ -93,6 +93,8 @@ def load_config(config_path=None):
         _fatal(f"Error: could not read config.json -- {exc}", log_path)
 
     config["log_path"] = log_path
+    # Kept so refresh_models() can write the discovered model list back.
+    config["config_path"] = config_path
 
     for key in ("requests_dir", "responses_dir"):
         raw = config.get(key, "").strip()
@@ -198,6 +200,78 @@ def resolve_model(config, name):
     """
     wanted = (name or "").strip()
     return wanted if wanted in (config.get("llm") or {}).get("models", []) else None
+
+
+def refresh_models(config, client):
+    """Ask the provider which models exist right now, and offer exactly those.
+
+    Runs once at startup. On success `llm.models` becomes the provider's list
+    -- in memory, so the heartbeat advertises it to the app's picker, and in
+    config.json, so the file shows what is really available. If the configured
+    default `llm.model` is not in that list it is replaced by the first model
+    that is: a default the provider does not have would fail every request
+    sent without an explicit model.
+
+    Any failure keeps the configured list unchanged. A model list is a
+    convenience; it is never a reason for the server not to start.
+
+    Returns True if the list was replaced.
+    """
+    llm = config.get("llm") or {}
+    if client is None or llm.get("discover_models", True) is False:
+        return False
+
+    try:
+        available = client.list_models()
+    except LLMError as error:
+        message = f"Could not fetch the model list [{error.kind}] -- {error}"
+        print(f"Models:          {message}; keeping config.json's list.")
+        log_line(config["log_path"], message)
+        return False
+
+    if not available:
+        message = "The provider listed no models; keeping config.json's list."
+        print(f"Models:          {message}")
+        log_line(config["log_path"], message)
+        return False
+
+    default = (llm.get("model") or "").strip()
+    if default not in available:
+        log_line(
+            config["log_path"],
+            f"Default model {default!r} is not available; using {available[0]!r}.",
+        )
+        default = available[0]
+        client.model = default
+
+    llm["models"] = available
+    llm["model"] = default
+    print(f"Models:          {len(available)} available from the provider (default {default})")
+    _save_models(config, available, default)
+    return True
+
+
+def _save_models(config, models, default):
+    """Write the discovered list into config.json, touching nothing else.
+
+    The file is re-read rather than `config` dumped: by now `config` holds
+    resolved absolute paths and derived keys that must not end up in the file,
+    and re-reading is what guarantees a key taken from the environment is
+    never written to disk.
+    """
+    path = config.get("config_path")
+    raw = read_json(path) if path else None
+    if not isinstance(raw, dict):
+        return
+    llm = raw.setdefault("llm", {})
+    if llm.get("models") == models and llm.get("model") == default:
+        return
+    llm["models"] = models
+    llm["model"] = default
+    try:
+        atomic_write_json(path, raw)
+    except OSError as exc:
+        log_line(config["log_path"], f"Could not save the model list to config.json: {exc}")
 
 
 def call_llm(messages, client, model=None):
@@ -473,6 +547,9 @@ def main():
     else:
         print("LLM endpoint:    NOT CONFIGURED -- answering with the stub.")
         print("                 Set llm.enabled and llm.endpoint in config.json.")
+    # Before the first heartbeat, so the app's picker never shows the stale
+    # list from config.json first and then changes under the user.
+    refresh_models(config, client)
     print("Press Ctrl+C to stop.")
     print()
 

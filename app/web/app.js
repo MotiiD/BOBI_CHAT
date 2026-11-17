@@ -93,7 +93,10 @@ const state = {
   sessions: [],
   currentSessionId: null,
   messages: [],
-  pending: null,       // { requestId, startedAt }
+  // session_id -> { requestId, startedAt }. Per session, not one global slot:
+  // a reply being worked on in one chat must not lock the composer -- or put
+  // a "Thinking" bubble -- in whichever chat the user switches to next.
+  pending: {},
   search: "",
   renaming: null,
   editing: null,       // request_id of the user turn open in the editor
@@ -104,6 +107,23 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+/* The request the open chat is waiting on, or null. */
+function currentPending() {
+  return (state.currentSessionId && state.pending[state.currentSessionId]) || null;
+}
+
+/* Forget whichever session was waiting on this request. Returns that
+ * session's id, or null if nothing was. */
+function clearPending(requestId) {
+  for (const [sessionId, pending] of Object.entries(state.pending)) {
+    if (pending.requestId === requestId) {
+      delete state.pending[sessionId];
+      return sessionId;
+    }
+  }
+  return null;
+}
 const el = (tag, className, text) => {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -258,6 +278,7 @@ function sessionRow(session) {
 
   const parts = [relativeTime(session.updated_at)];
   if (session.message_count) parts.push(`${session.message_count} msg`);
+  if (state.pending[session.session_id]) parts.push("thinking…");
   row.append(el("div", "session-meta", parts.filter(Boolean).join(" · ")));
 
   const menu = el("div", "session-menu");
@@ -291,12 +312,15 @@ function sessionRow(session) {
     if (!ok) return;
 
     await window.pywebview.api.delete_session(session.session_id);
+    // Nothing will ever be shown for a reply to a chat that no longer exists.
+    delete state.pending[session.session_id];
     if (session.session_id === state.currentSessionId) {
       state.currentSessionId = null;
       state.messages = [];
       state.editing = null;
       $("chat-title").textContent = "New Chat";
       updateMeter(null);
+      setBusy(false);
       renderMessages();
     }
     await refreshSessions();
@@ -499,17 +523,57 @@ function copyButton(text) {
   button.type = "button";
   button.addEventListener("click", async (event) => {
     event.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = "Copied";
-    } catch (e) {
-      // Clipboard access can be blocked in an embedded webview. Fall back to
-      // selecting the text so the user can still copy it by hand.
-      button.textContent = "Select it";
-    }
+    button.textContent = (await copyText(text)) ? "Copied" : "Select it";
     setTimeout(() => { button.textContent = "Copy"; }, 1400);
   });
   return button;
+}
+
+/* Put text on the clipboard. Resolves true if it got there.
+ *
+ * navigator.clipboard alone is not enough here, and relying on it is why Copy
+ * used to do nothing at all. It only exists in a secure context -- web mode is
+ * plain http:// to a LAN address, so there it is simply undefined -- and in the
+ * desktop webview its promise can wait on a permission prompt that is never
+ * shown, so neither "Copied" nor the error label ever appeared.
+ *
+ * execCommand("copy") is old, but it is synchronous, needs no permission
+ * inside a click handler and works in both places, so it goes first. It must
+ * run before any await: once the handler yields, the click no longer counts as
+ * a user gesture and the browser refuses the copy. */
+function copyText(text) {
+  if (legacyCopy(text)) return Promise.resolve(true);
+  if (!navigator.clipboard || !navigator.clipboard.writeText) {
+    return Promise.resolve(false);
+  }
+  const gaveUp = new Promise((resolve) => setTimeout(() => resolve(false), 1500));
+  const wrote = navigator.clipboard.writeText(text).then(() => true, () => false);
+  return Promise.race([wrote, gaveUp]);
+}
+
+function legacyCopy(text) {
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  // On screen (execCommand ignores a hidden element) but invisible, and fixed
+  // so selecting it cannot scroll the transcript.
+  area.style.cssText =
+    "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;";
+  const previous = document.activeElement;
+  document.body.append(area);
+
+  let ok = false;
+  try {
+    area.focus({ preventScroll: true });
+    area.select();
+    area.setSelectionRange(0, text.length);
+    ok = document.execCommand("copy");
+  } catch (e) {
+    ok = false;
+  }
+  area.remove();
+  if (previous && previous.focus) previous.focus({ preventScroll: true });
+  return ok;
 }
 
 /* ── Messages ────────────────────────────────────────────── */
@@ -518,7 +582,7 @@ function renderMessages() {
   const container = $("messages");
   container.replaceChildren();
 
-  if (!state.messages.length && !state.pending) {
+  if (!state.messages.length && !currentPending()) {
     container.append(emptyState());
     return;
   }
@@ -526,7 +590,7 @@ function renderMessages() {
   for (const message of state.messages) {
     container.append(message.role === "user" ? userTurn(message) : botTurn(message));
   }
-  if (state.pending) container.append(thinkingTurn());
+  if (currentPending()) container.append(thinkingTurn());
 
   scrollToBottom(true);
 }
@@ -554,7 +618,7 @@ function userTurn(message) {
   // file written before this feature existed. While a reply is in flight the
   // control is left out too: editing would rewind a conversation the server is
   // still adding to.
-  if (message.request_id && !state.pending) {
+  if (message.request_id && !currentPending()) {
     const foot = el("div", "turn-foot turn-foot-user");
     const edit = el("button", "act-btn", "Edit");
     edit.type = "button";
@@ -631,7 +695,7 @@ function messageIndex(requestId) {
 }
 
 function beginEdit(message) {
-  if (state.pending) return;
+  if (currentPending()) return;
   state.editing = message.request_id;
   state.editDraft = message.text || "";
   renderMessages();
@@ -651,7 +715,7 @@ function cancelEdit() {
  * stored is the only way the screen is guaranteed to agree with the file --
  * patching it by hand is how the two drift apart. */
 async function saveEdit(requestId) {
-  if (state.pending) return;
+  if (currentPending()) return;
 
   const text = state.editDraft.trim();
   const index = messageIndex(requestId);
@@ -668,6 +732,7 @@ async function saveEdit(requestId) {
     return;
   }
 
+  const sessionId = state.currentSessionId;
   setBusy(true);
   const sent = await window.pywebview.api.edit_prompt(
     requestId, text, state.model, state.mode
@@ -675,15 +740,24 @@ async function saveEdit(requestId) {
   if (!sent) {
     // The bridge refused it and nothing was changed on disk. Put the
     // transcript back on screen as it was.
-    setBusy(false);
-    renderMessages();
+    if (state.currentSessionId === sessionId) {
+      setBusy(false);
+      renderMessages();
+    }
+    return;
+  }
+
+  state.pending[sent.session_id] = { requestId: sent.request_id, startedAt: Date.now() };
+
+  // The user may have opened another chat while the bridge was answering.
+  // That chat is what is on screen now; reloading this one would replace it.
+  if (state.currentSessionId !== sent.session_id) {
+    await refreshSessions();
     return;
   }
 
   const session = await window.pywebview.api.load_session(sent.session_id);
-  state.currentSessionId = sent.session_id;
   state.messages = session ? session.messages : [];
-  state.pending = { requestId: sent.request_id, startedAt: Date.now() };
   $("chat-title").textContent = sent.title;
   state.stickToBottom = true;
   renderMessages();
@@ -751,10 +825,7 @@ function copyPlainButton(text) {
   const button = el("button", "act-btn", "Copy");
   button.type = "button";
   button.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = "Copied";
-    } catch (e) { button.textContent = "Blocked"; }
+    button.textContent = (await copyText(text)) ? "Copied" : "Blocked";
     setTimeout(() => { button.textContent = "Copy"; }, 1400);
   });
   return button;
@@ -774,10 +845,11 @@ function thinkingTurn() {
 }
 
 function tickElapsed() {
-  if (!state.pending) return;
+  const pending = currentPending();
+  if (!pending) return;
   const node = document.querySelector('[data-thinking="1"] .elapsed');
   if (!node) return;
-  const seconds = Math.floor((Date.now() - state.pending.startedAt) / 1000);
+  const seconds = Math.floor((Date.now() - pending.startedAt) / 1000);
   node.textContent = seconds >= 2 ? `${seconds}s` : "";
 }
 
@@ -854,6 +926,9 @@ async function openSession(sessionId) {
   state.editDraft = "";
   state.stickToBottom = true;
   $("chat-title").textContent = session.title || "New Chat";
+  // The composer follows the chat on screen: locked only if THIS chat is
+  // still waiting on a reply, whatever the others are doing.
+  setBusy(Boolean(currentPending()));
   renderMessages();
   scrollToBottom(false);
   updateMeter(lastUsage());
@@ -874,6 +949,7 @@ async function startNewChat() {
   state.editing = null;
   state.editDraft = "";
   $("chat-title").textContent = session.title;
+  setBusy(false);
   renderMessages();
   updateMeter(null);
   await refreshSessions();
@@ -926,7 +1002,7 @@ function setBusy(busy) {
 $("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
 
-  if (state.pending) {
+  if (currentPending()) {
     await stopPending();
     return;
   }
@@ -944,11 +1020,23 @@ $("composer").addEventListener("submit", async (event) => {
   autoGrow();
   setBusy(true);
 
+  const asked = state.currentSessionId;
   const sent = await window.pywebview.api.send_prompt(text, state.model, state.mode);
-  if (!sent) { setBusy(false); return; }
+  if (!sent) {
+    if (state.currentSessionId === asked) setBusy(false);
+    return;
+  }
+
+  state.pending[sent.session_id] = { requestId: sent.request_id, startedAt: Date.now() };
+
+  // Another chat was opened while the bridge was answering. The question is
+  // saved in its own chat and shows up there; this one must not grow it.
+  if (state.currentSessionId !== asked) {
+    await refreshSessions();
+    return;
+  }
 
   state.currentSessionId = sent.session_id;
-  state.pending = { requestId: sent.request_id, startedAt: Date.now() };
   state.messages.push({ role: "user", text, request_id: sent.request_id,
                         timestamp: new Date().toISOString() });
   $("chat-title").textContent = sent.title;
@@ -963,12 +1051,13 @@ $("composer").addEventListener("submit", async (event) => {
  * shows up later, poll_response() sees this request as already answered and
  * quietly discards it instead of surprising the user with a stale reply. */
 async function stopPending() {
-  if (!state.pending) return;
-  const requestId = state.pending.requestId;
-  state.pending = null;
+  const pending = currentPending();
+  if (!pending) return;
+  const requestId = pending.requestId;
+  delete state.pending[state.currentSessionId];
   setBusy(false);
   // The thinking bubble lives in the DOM from the last renderMessages() call
-  // while state.pending was truthy -- clearing the flag above does not, by
+  // while this chat was pending -- clearing the entry above does not, by
   // itself, remove it. This has to run unconditionally, not only when the
   // "Stopped." message below also gets appended, or the bubble is left
   // on screen forever whenever cancel() returns nothing (session already
@@ -985,16 +1074,25 @@ async function stopPending() {
 }
 
 async function retryTurn(requestId) {
-  if (state.pending) return;
+  if (currentPending()) return;
+  const asked = state.currentSessionId;
   setBusy(true);
   const sent = await window.pywebview.api.retry(requestId);
-  if (!sent) { setBusy(false); return; }
+  if (!sent) {
+    if (state.currentSessionId === asked) setBusy(false);
+    return;
+  }
+
+  state.pending[sent.session_id] = { requestId: sent.request_id, startedAt: Date.now() };
+  if (state.currentSessionId !== sent.session_id) {
+    await refreshSessions();
+    return;
+  }
 
   // The failed exchange was dropped server-side; reload so the transcript
   // matches what is actually stored rather than patching it by hand.
   const session = await window.pywebview.api.load_session(sent.session_id);
   state.messages = session ? session.messages : [];
-  state.pending = { requestId: sent.request_id, startedAt: Date.now() };
   state.stickToBottom = true;
   renderMessages();
   await refreshSessions();
@@ -1013,19 +1111,19 @@ async function poll() {
 
   let changed = false;
   for (const response of responses) {
-    if (state.pending && response.request_id === state.pending.requestId) {
-      state.pending = null;
+    const waited = clearPending(response.request_id);
+    if (waited && waited === state.currentSessionId) {
       setBusy(false);
-      // Must force a re-render even if this reply turns out to belong to a
-      // session that is not the one currently open (next check below): the
-      // thinking bubble is rendered from the global `pending` flag, not from
-      // which session it belongs to, so clearing the flag without
-      // re-rendering leaves it stuck on screen in whatever session IS open.
+      // The thinking bubble has to come off even if nothing else below
+      // changes the transcript.
       changed = true;
     }
     // A reply can arrive for a session the user has since navigated away
     // from. It is already saved to history; just do not splice it in here.
-    if (response.session_id !== state.currentSessionId) continue;
+    // Timed-out requests come back with no session_id, so fall back to the
+    // session that was waiting on them.
+    const sessionId = response.session_id || waited;
+    if (!sessionId || sessionId !== state.currentSessionId) continue;
 
     state.messages.push({
       role: "bot",
@@ -1102,9 +1200,12 @@ function fillPicker(select, values, key, fallback) {
   }
   select.disabled = false;
 
-  // A remembered choice the server no longer offers falls back rather than
-  // silently selecting nothing.
-  const chosen = values.includes(remembered) ? remembered : values[0];
+  // A remembered choice the server no longer offers -- the server refreshes
+  // its model list from the provider at startup -- falls back to the
+  // server's default rather than silently selecting nothing.
+  const chosen = values.includes(remembered)
+    ? remembered
+    : values.includes(fallback) ? fallback : values[0];
   select.value = chosen;
   state[key] = chosen;
 }

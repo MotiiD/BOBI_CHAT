@@ -129,6 +129,20 @@ model name of its own; it only offers what this list advertises (see
 request sends that isn't in this list rather than forwarding it and getting
 a 404 back from the provider.
 
+**The list is refreshed from the provider at every server start.**
+`refresh_models()` (`server/main.py`) calls `client.list_models()`, a single
+`GET` to `<endpoint base>/models` -- `.../v1/chat/completions` becomes
+`.../v1/models` -- expecting the OpenAI shape
+`{"object": "list", "data": [{"id": "...", "object": "model", ...}]}`. On
+success the ids replace `llm.models` in memory (so the heartbeat advertises
+them) and in `config.json` (only `llm.models` / `llm.model` are rewritten;
+the file is re-read, never dumped from the resolved config). A default `model`
+the provider no longer lists is replaced by the first available one. Any
+failure -- unreachable, non-200, wrong shape, empty list -- is logged and the
+configured list is kept; it never stops the server starting. Two optional
+keys: `"models_endpoint"` (full URL, `LLMClient` only) for an API laid out
+differently, and `"discover_models": false` to keep a hand-curated list.
+
 **Never commit a key.** Leave `api_key` empty and set the environment variable
 named by `api_key_env`; `make_client()` reads it at startup. A key in
 `config.json` is a key in the repository.

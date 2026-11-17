@@ -136,6 +136,105 @@ class TestModelSelection(ServerTestCase):
         self.assertIsNone(client.models[0])
 
 
+class ModelListClient:
+    """A client whose list_models() replays one outcome."""
+
+    def __init__(self, outcome, model="model-a"):
+        self.outcome = outcome
+        self.model = model
+
+    def list_models(self):
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+class TestRefreshModels(ServerTestCase):
+    """Startup GET /v1/models: what the provider has replaces llm.models."""
+
+    def make_config(self, **llm):
+        path = os.path.join(self.tmpdir, "config.json")
+        on_disk = {
+            "requests_dir": "../queue/requests",
+            "llm": {"enabled": True, "model": "model-a",
+                    "models": ["model-a", "model-b"], "api_key": "", **llm},
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(on_disk, f)
+
+        config = self.config()
+        config["llm"].update(llm)
+        config["config_path"] = path
+        config["log_path"] = os.path.join(self.tmpdir, "server.log")
+        # A derived, resolved value that must never be written back.
+        config["requests_dir"] = "C:/absolute/queue/requests"
+        return config
+
+    def on_disk(self, config):
+        with open(config["config_path"], encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_available_models_replace_the_configured_list(self):
+        config = self.make_config()
+        client = ModelListClient(["model-a", "model-c"])
+
+        self.assertTrue(server_main.refresh_models(config, client))
+        self.assertEqual(config["llm"]["models"], ["model-a", "model-c"])
+        self.assertEqual(config["llm"]["model"], "model-a")
+
+    def test_config_json_is_updated_and_nothing_else_changes(self):
+        config = self.make_config()
+        server_main.refresh_models(config, ModelListClient(["model-a", "model-c"]))
+
+        saved = self.on_disk(config)
+        self.assertEqual(saved["llm"]["models"], ["model-a", "model-c"])
+        self.assertEqual(saved["requests_dir"], "../queue/requests")
+        self.assertEqual(saved["llm"]["api_key"], "")
+
+    def test_unavailable_default_moves_to_the_first_available(self):
+        config = self.make_config()
+        client = ModelListClient(["model-x", "model-y"])
+
+        server_main.refresh_models(config, client)
+        self.assertEqual(config["llm"]["model"], "model-x")
+        self.assertEqual(client.model, "model-x")
+        self.assertEqual(self.on_disk(config)["llm"]["model"], "model-x")
+
+    def test_heartbeat_advertises_the_new_list(self):
+        config = self.make_config()
+        config["status_path"] = os.path.join(self.tmpdir, "server.status.json")
+        server_main.refresh_models(config, ModelListClient(["model-z"]))
+        server_main.write_heartbeat(config, object())
+
+        with open(config["status_path"], encoding="utf-8") as f:
+            status = json.load(f)
+        self.assertEqual(status["models"], ["model-z"])
+        self.assertEqual(status["default_model"], "model-z")
+
+    def test_failure_keeps_the_configured_list(self):
+        config = self.make_config()
+        client = ModelListClient(LLMError("network", "down"))
+
+        self.assertFalse(server_main.refresh_models(config, client))
+        self.assertEqual(config["llm"]["models"], ["model-a", "model-b"])
+        self.assertEqual(self.on_disk(config)["llm"]["models"], ["model-a", "model-b"])
+
+    def test_an_empty_list_keeps_the_configured_list(self):
+        config = self.make_config()
+        self.assertFalse(server_main.refresh_models(config, ModelListClient([])))
+        self.assertEqual(config["llm"]["models"], ["model-a", "model-b"])
+
+    def test_stub_mode_does_not_ask(self):
+        config = self.make_config()
+        self.assertFalse(server_main.refresh_models(config, None))
+
+    def test_discover_models_false_opts_out(self):
+        config = self.make_config(discover_models=False)
+        client = ModelListClient(["model-z"])
+        self.assertFalse(server_main.refresh_models(config, client))
+        self.assertEqual(config["llm"]["models"], ["model-a", "model-b"])
+
+
 class TestModeSelection(ServerTestCase):
     def test_mode_supplies_the_system_prompt(self):
         client = FakeClient("ok")
