@@ -8,6 +8,9 @@ JSON-serialisable data and must never raise into the bridge.
 
 import base64
 import codecs
+import functools
+import inspect
+import json
 import os
 import sys
 import threading
@@ -19,6 +22,26 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "contract")
 )
 from queue_io import atomic_write_json, list_json, read_json
+
+import code_runner
+import tools
+
+
+def _locked(method):
+    """Run a bridge method under the Api's lock.
+
+    pywebview calls each js_api method on a thread of its own, and Code mode
+    adds a worker thread (code_runner) changing the same transcripts. The
+    signature is copied because pywebview builds the page's function from
+    the parameter names it reads off the method.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    wrapper.__signature__ = inspect.signature(method)
+    return wrapper
 
 # Attachments: text and code files only, sent with one message.
 #
@@ -99,6 +122,21 @@ def format_size(size):
     if size >= 1024:
         return f"{size / 1024:.0f} KB"
     return f"{size} bytes"
+
+
+# What a Code batch keeps on its message for the worker, and the page never
+# needs: the calls' full arguments (whole files, for a write), every result
+# in full, and the approval card with its fingerprint.
+_BATCH_FIELDS = ("tool_calls", "tool_results", "pending_card", "batch_folder")
+
+
+def _page_message(message):
+    """A transcript message as the page gets it: a deep copy, without the
+    Code batch's working fields."""
+    copy = json.loads(json.dumps(message, ensure_ascii=False))
+    for field in _BATCH_FIELDS:
+        copy.pop(field, None)
+    return copy
 
 
 class StagedFiles:
@@ -237,8 +275,17 @@ class Api:
         self._seen_mtime = None      # the status file's mtime as of our last read
         self._current_session_id = None
         self._sessions = {}
+
+        # Code mode runs the model's tool calls HERE, on the computer whose
+        # folder they act on -- the server may be on another one (Task 23).
+        self._lock = threading.RLock()
+        self._updates = []           # changed messages for the next poll
+        self._secret_env = ("LLM_API_KEY",)
+        self._runner = code_runner.CodeRunner(self) if self._code_mode else None
+
         os.makedirs(history_dir, exist_ok=True)
         self._load_all_sessions()
+        self._resume_tool_batches()
 
     # -- Persistence --
 
@@ -288,6 +335,7 @@ class Api:
             summary["workspace"] = session.get("workspace", "")
         return summary
 
+    @_locked
     def get_sessions(self):
         result = [self._summarise(s) for s in self._sessions.values()]
         result.sort(key=lambda s: s["updated_at"], reverse=True)
@@ -297,6 +345,7 @@ class Api:
         """What this window can do, so the page shows only what works."""
         return {"code_mode": self._code_mode}
 
+    @_locked
     def new_session(self, kind="chat"):
         kind = kind if self._code_mode and kind in KINDS else "chat"
         session_id = str(uuid.uuid4())
@@ -322,6 +371,7 @@ class Api:
             result["workspace"] = session["workspace"]
         return result
 
+    @_locked
     def load_session(self, session_id):
         session = self._sessions.get(session_id)
         if not session:
@@ -330,7 +380,9 @@ class Api:
         result = {
             "session_id": session["session_id"],
             "title": session.get("title", "New Chat"),
-            "messages": session["messages"],
+            # A copy: the bridge turns this into JSON after the lock is
+            # released, while the Code worker may be changing the original.
+            "messages": [_page_message(m) for m in session["messages"]],
             "kind": self._kind(session),
         }
         if result["kind"] == "code":
@@ -358,11 +410,13 @@ class Api:
         except OSError as exc:
             self._log(f"Could not save the recent folders: {exc}")
 
+    @_locked
     def get_recent_folders(self):
         if not self._code_mode:
             return []
         return [{"path": p, "name": folder_name(p)} for p in self._recent_folders()]
 
+    @_locked
     def set_workspace(self, path):
         """Point the open Code session at a folder. Returns {"workspace",
         "name"} or {"error": "..."}."""
@@ -396,6 +450,7 @@ class Api:
             return None
         return self.set_workspace(chosen)
 
+    @_locked
     def rename_session(self, session_id, title):
         session = self._sessions.get(session_id)
         if not session:
@@ -405,6 +460,7 @@ class Api:
         self._save_session(session_id)
         return {"session_id": session_id, "title": session["title"]}
 
+    @_locked
     def delete_session(self, session_id):
         if session_id not in self._sessions:
             return {"deleted": False}
@@ -590,6 +646,7 @@ class Api:
 
     # -- Queue --
 
+    @_locked
     def send_prompt(self, text, model=None, mode=None, edit_of="", attachment_ids=None):
         """Queue one turn.
 
@@ -621,8 +678,17 @@ class Api:
         kind = self._kind(session)
         workspace = session.get("workspace", "") if kind == "code" else ""
         if kind == "code" and not workspace:
-            # A Code turn always names its folder; the page asks for one first.
+            # A Code turn always has a folder; the page asks for one first.
             return None
+        environment = None
+        if kind == "code":
+            # What the model is told: the folder's NAME, this computer's OS
+            # and shell. The path itself never leaves this machine -- the
+            # tools run here (code_runner), and the server has no use for it.
+            try:
+                environment = tools.environment(tools.open_workspace(workspace, self._secret_env))
+            except tools.ToolError:
+                return None
 
         request_id = str(uuid.uuid4())
         now = self._now()
@@ -636,35 +702,30 @@ class Api:
         if files:
             self._save_attachments(request_id, files)
 
+        request = {
+            "request_id": request_id,
+            "client_id": self.client_id,
+            "session_id": session_id,
+            "prompt": text,
+            # Names, not prompts: the server owns the mode's text and
+            # validates the name, so the app can never inject a system
+            # prompt of its own into context window 2.
+            "model": (model or "").strip(),
+            "mode": (mode or "").strip(),
+            # "" for an ordinary turn; the server treats a missing or
+            # empty value as "nothing to unwind".
+            "edit_of": (edit_of or "").strip(),
+            # This turn's files, like the prompt: content the user is
+            # sending now, never anything from earlier in the chat.
+            "attachments": files,
+            # "chat" or "code" -- a name, resolved by the server.
+            "agent": kind,
+            "created_at": now,
+        }
+        if environment:
+            request["environment"] = environment
         try:
-            atomic_write_json(
-                os.path.join(self.requests_dir, f"{request_id}.json"),
-                {
-                    "request_id": request_id,
-                    "client_id": self.client_id,
-                    "session_id": session_id,
-                    "prompt": text,
-                    # Names, not prompts: the server owns the mode's text and
-                    # validates the name, so the app can never inject a system
-                    # prompt of its own into context window 2.
-                    "model": (model or "").strip(),
-                    "mode": (mode or "").strip(),
-                    # "" for an ordinary turn; the server treats a missing or
-                    # empty value as "nothing to unwind".
-                    "edit_of": (edit_of or "").strip(),
-                    # This turn's files, like the prompt: content the user is
-                    # sending now, never anything from earlier in the chat.
-                    "attachments": files,
-                    # "chat" or "code" -- a name, resolved by the server.
-                    "agent": kind,
-                    # Code only: the folder this turn works in. A path, not a
-                    # name -- the one value on the wire, because the folder
-                    # is on this machine and only this window can choose it.
-                    # The server checks it again; web mode never sends one.
-                    "workspace": workspace,
-                    "created_at": now,
-                },
-            )
+            atomic_write_json(os.path.join(self.requests_dir, f"{request_id}.json"), request)
         except OSError as exc:
             # requests_dir vanished mid-session (network share dropped,
             # permissions changed, disk full) -- must never raise into the
@@ -677,6 +738,16 @@ class Api:
         self._pending[request_id] = time.monotonic()
         if kind == "code":
             self._timeouts[request_id] = self.code_request_timeout
+            # A new question moves on from any batch still running or
+            # waiting on a card: its results would answer a turn the server
+            # has already let go of.
+            for earlier in session["messages"]:
+                if earlier.get("role") == "bot" and earlier.get("status") in (
+                    "tool_calls", "needs_approval"
+                ):
+                    earlier["abandoned"] = True
+                    for field in _BATCH_FIELDS:
+                        earlier.pop(field, None)
 
         message = {
             "role": "user",
@@ -691,6 +762,10 @@ class Api:
         }
         if files:
             message["attachments"] = [{"name": f["name"], "size": f["size"]} for f in files]
+        if kind == "code":
+            # The folder this turn was asked about: its tools run there even
+            # if the chat is pointed somewhere else before they do.
+            message["folder"] = workspace
         session["messages"].append(message)
         session["updated_at"] = now
         if sum(1 for m in session["messages"] if m["role"] == "user") == 1:
@@ -704,6 +779,7 @@ class Api:
             "attachments": message.get("attachments", []),
         }
 
+    @_locked
     def retry(self, request_id):
         """Resend the prompt behind a failed turn.
 
@@ -750,6 +826,7 @@ class Api:
             self._drop_attachments([original])
         return sent
 
+    @_locked
     def edit_prompt(self, request_id, text, model=None, mode=None):
         """Reword an earlier question and ask it again from that point.
 
@@ -824,6 +901,7 @@ class Api:
             self._drop_attachments(dropped)
         return sent
 
+    @_locked
     def cancel(self, request_id):
         """Stop waiting on a request.
 
@@ -835,13 +913,35 @@ class Api:
         sees this request as already answered and discards it instead of
         surprising the user with a reply to something they stopped.
         """
-        self._pending.pop(request_id, None)
-        self._timeouts.pop(request_id, None)
-
         session_id = self._session_for_request(request_id)
         session = self._sessions.get(session_id) if session_id else None
         if not session:
+            self._pending.pop(request_id, None)
+            self._timeouts.pop(request_id, None)
             return None
+
+        running = self._find_bot(session, request_id)
+        if (running is not None and running.get("status") == "tools_done"
+                and running.get("resume_request_id") in self._pending):
+            # The page has not yet seen that the results went out: what is
+            # in flight now is the request carrying them. Stop that one.
+            request_id = running["resume_request_id"]
+            running = None
+        self._pending.pop(request_id, None)
+        self._timeouts.pop(request_id, None)
+
+        # Stop during a Code batch: the tools are running HERE, so this is
+        # where it stops. A step already running finishes; nothing after it
+        # runs, and no results go back.
+        if running is not None and running.get("status") in ("tool_calls", "needs_approval"):
+            running["abandoned"] = True
+            running["status"] = "cancelled"
+            for field in _BATCH_FIELDS:
+                running.pop(field, None)
+            running["blocks"].append({"type": "box", "content": "Stopped.", "style": "info"})
+            session["updated_at"] = self._now()
+            self._save_session(session_id)
+            return {**_page_message(running), "session_id": session_id}
 
         already = any(
             m["role"] == "bot" and m.get("request_id") == request_id
@@ -867,19 +967,20 @@ class Api:
         self._save_session(session_id)
         return {**message, "session_id": session_id}
 
-    # -- Code: Allow / Deny --
+    # -- Code: running the model's tool calls (code_runner) --
 
+    @_locked
     def approve(self, request_id, decision):
-        """Answer the change a paused Code turn is waiting on.
+        """Answer the change a Code batch is waiting on.
 
-        `request_id` is the reply that asked (status "needs_approval");
-        `decision` is "allow" or "deny". Sends a resume request carrying the
-        ids from the reply's approval block -- never the change itself: the
-        server runs only what it showed, from its own checkpoint.
+        `request_id` is the reply whose card is open; `decision` is "allow"
+        or "deny". The worker then runs exactly the call on the card
+        (tools.run_approved) or tells the model it was denied, and carries
+        on with the batch.
 
-        Returns {"request_id", "session_id", "decision"} for the request now
-        in flight, or None if there is nothing to decide (already decided,
-        unknown, or this window has no Code mode).
+        Returns {"request_id", "session_id", "decision"} -- the reply whose
+        tools are now running again -- or None if there is nothing to decide
+        (already decided, moved on from, unknown, or no Code mode here).
         """
         if not self._code_mode or decision not in ("allow", "deny"):
             return None
@@ -888,8 +989,91 @@ class Api:
             return None
         session, message, block = found
 
+        block["decision"] = decision
+        message["pending_card"]["decision"] = decision
+        message["status"] = "tool_calls"
+        session["updated_at"] = self._now()
+        self._save_session(session["session_id"])
+        self._runner.submit(session["session_id"], request_id)
+        return {"request_id": request_id, "session_id": session["session_id"], "decision": decision}
+
+    def _waiting_approval(self, request_id):
+        """(session, message, block) for an undecided card in the reply
+        `request_id`, or None."""
+        for session in self._sessions.values():
+            if self._kind(session) != "code":
+                continue
+            message = self._find_bot(session, request_id)
+            if message is None:
+                continue
+            if (message.get("status") != "needs_approval" or message.get("abandoned")
+                    or not isinstance(message.get("pending_card"), dict)):
+                return None
+            call_id = message["pending_card"].get("call_id")
+            for block in reversed(message.get("blocks") or []):
+                if (block.get("type") == "approval" and block.get("call_id") == call_id
+                        and not block.get("decision")):
+                    return session, message, block
+            return None
+        return None
+
+    def _find_bot(self, session, request_id):
+        for message in session["messages"]:
+            if message.get("role") == "bot" and message.get("request_id") == request_id:
+                return message
+        return None
+
+    def _user_turn(self, session, request_id):
+        for message in session["messages"]:
+            if message.get("role") == "user" and message.get("request_id") == request_id:
+                return message
+        return None
+
+    def _moved_on_from(self, session, user_turn):
+        """True if a later question has been asked after `user_turn`."""
+        later = False
+        for message in session["messages"]:
+            if message is user_turn:
+                later = True
+            elif later and message.get("role") == "user":
+                return True
+        return False
+
+    def _live_batch(self, session_id, request_id):
+        """(session, message) for a batch the worker may carry on with:
+        still in the transcript, not moved on from, tools to run. Called
+        with the lock held."""
+        session = self._sessions.get(session_id)
+        if session is None:
+            return None
+        message = self._find_bot(session, request_id)
+        if (message is None or message.get("abandoned")
+                or message.get("status") != "tool_calls"
+                or not isinstance(message.get("tool_calls"), list)
+                or not isinstance(message.get("tool_results"), dict)):
+            return None
+        return session, message
+
+    def _changed(self, session, message, pending):
+        """Save a message the worker changed, and queue it for the page.
+
+        `pending` is the request the page should show as in flight for this
+        chat ("Working…"), or None when it is the user's turn.
+        """
+        session["updated_at"] = self._now()
+        self._save_session(session["session_id"])
+        self._updates.append({
+            "update": True,
+            "session_id": session["session_id"],
+            "request_id": message["request_id"],
+            "message": _page_message(message),
+            "pending_request_id": pending,
+        })
+
+    def _send_tool_results(self, session, message):
+        """Every call answered: send the results so the server can go on."""
+        results = message["tool_results"]
         resume_id = str(uuid.uuid4())
-        now = self._now()
         try:
             atomic_write_json(
                 os.path.join(self.requests_dir, f"{resume_id}.json"),
@@ -897,54 +1081,69 @@ class Api:
                     "request_id": resume_id,
                     "client_id": self.client_id,
                     "session_id": session["session_id"],
-                    # No new words: this request carries a decision, and the
-                    # server continues the turn it saved.
+                    # No new words: this request carries what the tools said,
+                    # and the server continues the turn it saved.
                     "prompt": "",
                     "model": "",
                     "mode": "",
                     "edit_of": "",
                     "attachments": [],
                     "agent": "code",
-                    "workspace": session.get("workspace", ""),
-                    "resume_of": block.get("resume_of", ""),
-                    "approval": {"call_id": block.get("call_id", ""), "decision": decision},
-                    "created_at": now,
+                    "resume_of": message["request_id"],
+                    "tool_results": [
+                        {"call_id": call["id"], **results[call["id"]]}
+                        for call in message["tool_calls"]
+                    ],
+                    "created_at": self._now(),
                 },
             )
         except OSError as exc:
-            self._log(f"Could not write the decision {resume_id[:8]} to the queue: {exc}")
-            return None
-
-        block["decision"] = decision
-        block["resume_request_id"] = resume_id
+            self._log(f"Could not send tool results {resume_id[:8]} to the queue: {exc}")
+            self._fail_batch(session, message, "The results could not be sent to the server.")
+            return
+        for field in _BATCH_FIELDS:
+            message.pop(field, None)
+        message["status"] = "tools_done"
+        message["resume_request_id"] = resume_id
         self._pending[resume_id] = time.monotonic()
         self._timeouts[resume_id] = self.code_request_timeout
-        session["updated_at"] = now
-        self._save_session(session["session_id"])
-        return {"request_id": resume_id, "session_id": session["session_id"], "decision": decision}
+        self._changed(session, message, pending=resume_id)
 
-    def _waiting_approval(self, request_id):
-        """(session, message, block) for an undecided approval in the reply
-        `request_id`, or None."""
+    def _fail_batch(self, session, message, text):
+        message["abandoned"] = True
+        message["status"] = "error"
+        for field in _BATCH_FIELDS:
+            message.pop(field, None)
+        message["blocks"].append({"type": "box", "content": text, "style": "error"})
+        self._changed(session, message, pending=None)
+
+    def _tool_batch_failed(self, session_id, request_id):
+        """The worker hit a bug of its own: end the batch in words, so the
+        chat is never left spinning on it."""
+        with self._lock:
+            found = self._live_batch(session_id, request_id)
+            if found is not None:
+                self._fail_batch(*found, "Something went wrong running the tools. Please try again.")
+
+    def _resume_tool_batches(self):
+        """Batches the app was running when it was closed carry on. One
+        waiting on a card waits for the user again."""
+        if self._runner is None:
+            return
         for session in self._sessions.values():
-            if self._kind(session) != "code":
-                continue
             for message in session["messages"]:
-                if message.get("role") != "bot" or message.get("request_id") != request_id:
-                    continue
-                if message.get("status") != "needs_approval":
-                    return None
-                for block in reversed(message.get("blocks") or []):
-                    if block.get("type") == "approval" and not block.get("decision"):
-                        return session, message, block
-                return None
-        return None
+                if (message.get("role") == "bot" and message.get("status") == "tool_calls"
+                        and not message.get("abandoned")):
+                    self._runner.submit(session["session_id"], message["request_id"])
 
     def _resumed_by(self, session, request_id):
-        """The reply whose approval was answered by the request `request_id`."""
+        """The reply whose tool results went out as the request `request_id`."""
         for message in session["messages"]:
             if message.get("role") != "bot":
                 continue
+            if message.get("resume_request_id") == request_id:
+                return message
+            # Transcripts from before Task 23 kept the link on the card.
             for block in message.get("blocks") or []:
                 if block.get("type") == "approval" and block.get("resume_request_id") == request_id:
                     return message
@@ -959,13 +1158,14 @@ class Api:
         return asked.get("turn_of") or asked.get("request_id") or request_id
 
     def _record_reply(self, response):
+        """Add a reply to its chat. Returns the message, or None."""
         session = self._sessions.get(response.get("session_id"))
         if not session:
-            return
+            return None
         request_id = response.get("request_id", "")
         message = {
             "role": "bot",
-            "blocks": response.get("blocks", []),
+            "blocks": list(response.get("blocks") or []),
             "status": response.get("status", "ok"),
             "usage": response.get("usage", {}),
             "request_id": request_id,
@@ -974,18 +1174,52 @@ class Api:
         root = self._turn_root(session, request_id)
         if root != request_id:
             message["turn_of"] = root
+        if message["status"] == "tool_calls":
+            calls = code_runner.clean_calls(response.get("tool_calls"))
+            asked = self._user_turn(session, root)
+            if calls is None or not self._code_mode or self._kind(session) != "code":
+                message["status"] = "error"
+                message["blocks"].append({
+                    "type": "box", "style": "error",
+                    "content": "The model asked for tools this window cannot run.",
+                })
+            elif asked is None or self._moved_on_from(session, asked):
+                # An answer to a turn the user has since left -- typically one
+                # that arrived after a restart, with a newer question already
+                # sent. Running its tools now would act for a question nobody
+                # is waiting on.
+                message["status"] = "cancelled"
+                message["abandoned"] = True
+                message["blocks"].append({
+                    "type": "box", "style": "info",
+                    "content": "A newer message replaced this request; its tools were not run.",
+                })
+            else:
+                message["tool_calls"] = calls
+                message["tool_results"] = {}
+                message["batch_folder"] = asked.get("folder") or session.get("workspace", "")
         session["messages"].append(message)
         session["updated_at"] = self._now()
         self._save_session(session["session_id"])
+        return message
 
+    @_locked
     def poll_response(self):
         """Collect replies addressed to us, plus any request that has timed out.
 
         Routing is decided by the client_id and request_id INSIDE the JSON.
         Files belonging to another app instance are left untouched on disk --
         deleting them would silently break the other instance.
+
+        Also returns Code messages the tool worker changed since the last
+        poll, as {"update": true, "session_id", "request_id", "message",
+        "pending_request_id"}.
         """
-        results = []
+        # The worker's updates first: each was queued before any reply read
+        # below could exist (the results it sends go out in the same locked
+        # step as its last update), so the page sees them in the true order.
+        results = self._updates
+        self._updates = []
 
         for fname in list_json(self.responses_dir):
             path = os.path.join(self.responses_dir, fname)
@@ -1005,11 +1239,20 @@ class Api:
                     self._discard(path)
                     continue
 
-            self._record_reply(response)
-            results.append(response)
+            message = self._record_reply(response)
             self._pending.pop(request_id, None)
             self._timeouts.pop(request_id, None)
             self._discard(path)
+
+            shown = {k: v for k, v in response.items() if k != "tool_calls"}
+            if message is not None:
+                shown["blocks"] = list(message["blocks"])
+                shown["status"] = message["status"]
+                if message["status"] == "tool_calls":
+                    # The tools run here now; the chat stays busy meanwhile.
+                    shown["pending_request_id"] = request_id
+                    self._runner.submit(response["session_id"], request_id)
+            results.append(shown)
 
         results.extend(self._expire_stale())
         return results

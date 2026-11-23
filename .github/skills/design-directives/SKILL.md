@@ -109,8 +109,8 @@ message column and take the prose around it sideways with it.
 Horizontal rule. No properties beyond `type`. Renders as `<hr>`.
 
 ### `tool` (Code mode)
-One step the agent took. Emitted by `blocks.tool_block()` from
-`server/agent.py`, never parsed from model text.
+One step the agent took. Made by the APP (`code_runner.tool_block()`) when it
+runs a tool, never parsed from model text and never sent by the server.
 
 | Property | Type | Default | Meaning |
 |---|---|---|---|
@@ -124,9 +124,12 @@ summary. With output it is a `<details class="tool-step">`, folded by default.
 A turn can take a dozen steps; they are the working-out, not the answer.
 
 ### `approval` (Code mode)
-A change waiting for the user. `blocks.approval_block()`, always the last
-block of a `needs_approval` response (message-contract skill, "Resuming a Code
-turn").
+A change waiting for the user. Made by the APP
+(`code_runner.approval_block()`) and appended to the reply whose tool calls
+it is running, which then has status `needs_approval` (message-contract
+skill, "Code turns: tool calls and results"). The file fingerprint and call
+digest it is checked against stay in the message's `pending_card`, which the
+page never receives.
 
 | Property | Type | Default | Meaning |
 |---|---|---|---|
@@ -134,9 +137,12 @@ turn").
 | `kind` | string | (required) | `diff` or `command` |
 | `body` | string | (required) | The unified diff, or the exact command line |
 | `note` | string | (none) | Extra facts: timeout, encoding or line-ending change |
-| `call_id` | string | (required) | Sent back with the decision |
-| `resume_of` | string | (required) | Sent back with the decision |
-| `decision` | string | (none) | Set by the APP once answered: `allow` / `deny` |
+| `call_id` | string | (required) | Which of the batch's calls this is |
+| `decision` | string | (none) | Set by the app once answered: `allow` / `deny` |
+
+The page updates a Code reply in place while its tools run: `poll_response()`
+returns `update` objects carrying the whole changed message, and the page
+replaces the message with the same `request_id` (`upsertMessage`).
 
 Renders as a card in the warning hue, with the diff one coloured line per
 element (`textContent` each) or the command in mono. **Deny** and **Allow**

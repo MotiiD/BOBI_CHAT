@@ -98,6 +98,9 @@ const state = {
   // a reply being worked on in one chat must not lock the composer -- or put
   // a "Thinking" bubble -- in whichever chat the user switches to next.
   pending: {},
+  // Requests the user pressed Stop on; late Code updates for them are
+  // ignored (see applyUpdate).
+  stopped: new Set(),
   search: "",
   renaming: null,
   editing: null,       // request_id of the user turn open in the editor
@@ -602,14 +605,15 @@ async function decide(message, block, decision, buttons) {
 
   const sent = await window.pywebview.api.approve(message.request_id, decision);
   if (!sent) {
-    // Nothing went out: the server is still waiting on the same card.
+    // Nothing was decided: the card is still waiting.
     for (const button of buttons) button.disabled = false;
     flashPlaceholder("That decision could not be sent. Try again.");
     return;
   }
   // The bridge stored the decision; mirror it so the card redraws decided.
+  // The worker carries on with this same reply, and its updates replace it.
   block.decision = decision;
-  block.resume_request_id = sent.request_id;
+  message.status = "tool_calls";
   state.pending[sent.session_id] = { requestId: sent.request_id, startedAt: Date.now() };
   if (state.currentSessionId === sent.session_id) {
     setBusy(true);
@@ -1264,6 +1268,9 @@ async function stopPending() {
   const pending = currentPending();
   if (!pending) return;
   const requestId = pending.requestId;
+  // A Code batch can have an update queued from just before this Stop; it
+  // must not mark the chat busy again when the next poll brings it.
+  state.stopped.add(requestId);
   delete state.pending[state.currentSessionId];
   setBusy(false);
   // The thinking bubble lives in the DOM from the last renderMessages() call
@@ -1277,7 +1284,8 @@ async function stopPending() {
 
   const message = await window.pywebview.api.cancel(requestId);
   if (message && message.session_id === state.currentSessionId) {
-    state.messages.push(message);
+    // Stopping a Code turn mid-tools changes the reply already on screen.
+    upsertMessage(message);
     renderMessages();
   }
   await refreshSessions();
@@ -1657,21 +1665,30 @@ async function poll() {
 
   let changed = false;
   for (const response of responses) {
+    if (response.update) {
+      if (applyUpdate(response)) changed = true;
+      continue;
+    }
     const waited = clearPending(response.request_id);
+    // Timed-out requests come back with no session_id, so fall back to the
+    // session that was waiting on them.
+    const sessionId = response.session_id || waited;
+    if (response.pending_request_id && sessionId) {
+      // The model asked for tools: they run in the app now, and the chat
+      // stays busy until the model has answered them.
+      state.pending[sessionId] = { requestId: response.pending_request_id, startedAt: Date.now() };
+    }
     if (waited && waited === state.currentSessionId) {
-      setBusy(false);
+      setBusy(Boolean(currentPending()));
       // The thinking bubble has to come off even if nothing else below
       // changes the transcript.
       changed = true;
     }
     // A reply can arrive for a session the user has since navigated away
     // from. It is already saved to history; just do not splice it in here.
-    // Timed-out requests come back with no session_id, so fall back to the
-    // session that was waiting on them.
-    const sessionId = response.session_id || waited;
     if (!sessionId || sessionId !== state.currentSessionId) continue;
 
-    state.messages.push({
+    upsertMessage({
       role: "bot",
       blocks: response.blocks || [],
       status: response.status || "ok",
@@ -1685,6 +1702,42 @@ async function poll() {
 
   if (changed) renderMessages();
   await refreshSessions();
+}
+
+/* Put a bot message in the open chat: in place of the one with the same
+ * request_id (a Code reply whose tools have moved on), or at the end. */
+function upsertMessage(message) {
+  const at = state.messages.findIndex(
+    (m) => m.role === "bot" && m.request_id === message.request_id
+  );
+  if (at >= 0) state.messages[at] = message;
+  else state.messages.push(message);
+}
+
+/* A Code reply the tool worker changed: a step finished, a card opened, or
+ * the results went back to the server. Returns true if the open chat
+ * needs redrawing. */
+function applyUpdate(update) {
+  if (state.stopped.has(update.request_id)) return false;
+  const sessionId = update.session_id;
+  const pending = state.pending[sessionId];
+  // Only the request this chat is waiting on (or nothing) may be replaced:
+  // anything else is a newer turn the update must not touch.
+  const ours = !pending || pending.requestId === update.request_id;
+  if (ours) {
+    if (update.pending_request_id) {
+      state.pending[sessionId] = {
+        requestId: update.pending_request_id,
+        startedAt: pending ? pending.startedAt : Date.now(),
+      };
+    } else {
+      delete state.pending[sessionId];
+    }
+  }
+  if (sessionId !== state.currentSessionId) return false;
+  upsertMessage(update.message);
+  setBusy(Boolean(currentPending()));
+  return true;
 }
 
 async function pollStatus() {

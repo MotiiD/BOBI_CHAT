@@ -73,6 +73,11 @@ itself. **History never crosses the queue.**
   `{"model": "...", "mode": "..."}`; the server resolves both against its own
   config and falls back on anything it doesn't recognise. A mode's actual
   system-prompt text never leaves the server.
+- **Code tools run in the app, never the server.** The app and the server may
+  be on different computers. The server relays the model's `tool_calls`; the
+  app runs them (`app/code_runner.py`, `app/tools.py`), asks before any
+  change, and sends `tool_results` back. No folder path goes on the wire --
+  only the folder's name, in `environment`.
 
 ## Skills
 
@@ -94,6 +99,6 @@ Load the matching skill before working in that area:
 python -m unittest discover -s tests
 ```
 
-640 tests (30 skipped without `openai`), no network required.
+661 tests (30 skipped without `openai`), no network required.
 `tests/test_end_to_end.py` starts the real server process against a temporary
 queue — if it passes, a fresh clone works.

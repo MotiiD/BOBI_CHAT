@@ -1,8 +1,12 @@
-"""Tests for the Code agent loop (server/agent.py, HANDOFF Task 20).
+"""Tests for the Code agent loop, server side (server/agent.py, Tasks 20, 23).
 
-A scripted client stands in for the model; everything else is real: the
-tools act on a temporary folder, the context store writes real files, and a
-paused turn lives in a real checkpoint between requests.
+The server never runs a tool: it relays the model's calls to the app
+(status "tool_calls") and continues when the app sends the results back (a
+resume request). A scripted client stands in for the model; the context
+store and the checkpoint are real files.
+
+What the tools do is tested in test_tools.py; the app running them in
+test_code_runner.py.
 """
 
 import json
@@ -17,7 +21,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "server"))
 
 import agent
 import main as server_main
-import tools
+import tool_specs
 from context_store import ContextStore
 from llm_client import LLMError, parse_reply, tool_result_message
 
@@ -56,13 +60,12 @@ class ScriptedClient:
         raise AssertionError("a Code turn must not use complete()")
 
 
+ENV = {"folder": "project", "os": "Windows 11", "shell": "PowerShell"}
+
+
 class AgentTestCase(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
-        self.folder = os.path.join(self.tmpdir, "project")
-        os.makedirs(self.folder)
-        with open(os.path.join(self.folder, "app.py"), "w", encoding="utf-8", newline="") as f:
-            f.write("print('hello')\n")
         self.store = ContextStore(os.path.join(self.tmpdir, "context"), "You are helpful.", 16000, 1024)
         self.config = {
             "system_prompt": "You are helpful.",
@@ -79,7 +82,7 @@ class AgentTestCase(unittest.TestCase):
     def request(self, prompt="fix it", request_id="r1", **extra):
         request = {
             "request_id": request_id, "client_id": "c", "session_id": "s1",
-            "prompt": prompt, "agent": "code", "workspace": self.folder,
+            "prompt": prompt, "agent": "code", "environment": dict(ENV),
             "created_at": "2026-01-01T00:00:00Z",
         }
         request.update(extra)
@@ -92,20 +95,24 @@ class AgentTestCase(unittest.TestCase):
     def beat(self):
         self.beats += 1
 
-    def resume(self, client, paused, decision, request_id="r2"):
-        block = next(b for b in paused["blocks"] if b["type"] == "approval")
+    def results(self, client, paused, outputs, request_id="r2"):
+        """Answer a tool_calls response: `outputs` maps call id -> output."""
         return self.handle(
-            self.request(prompt="", request_id=request_id, resume_of=block["resume_of"],
-                         approval={"call_id": block["call_id"], "decision": decision}),
+            self.request(prompt="", request_id=request_id, resume_of=paused["request_id"],
+                         tool_results=[{"call_id": cid, "ok": True, "output": out,
+                                        "summary": f"did {cid}"}
+                                       for cid, out in outputs.items()]),
             client,
         )
 
+    def ask(self, client, request=None):
+        """handle() plus the request_id the app would see on the response."""
+        request = request or self.request()
+        result = self.handle(request, client)
+        return {**result, "request_id": request["request_id"]}
+
     def stored(self):
         return [(m["role"], m["content"]) for m in self.store.load("s1")["messages"]]
-
-    def read(self, name):
-        with open(os.path.join(self.folder, name), encoding="utf-8") as f:
-            return f.read()
 
     def checkpoint(self):
         return os.path.exists(agent.checkpoint_path(self.store, "s1"))
@@ -120,15 +127,36 @@ class TestSimpleTurns(AgentTestCase):
         self.assertEqual(self.stored(), [("user", "what does app.py do?"),
                                          ("assistant", "It prints hello.")])
 
-    def test_the_model_gets_the_tools_and_the_folder(self):
+    def test_the_model_gets_the_tools_and_the_environment(self):
         client = ScriptedClient(reply(text="ok"))
         self.handle(self.request(), client)
         sent = client.calls[0]
-        self.assertEqual([t["function"]["name"] for t in sent["tools"]], list(tools.TOOLS))
+        self.assertEqual(sent["tools"], tool_specs.definitions())
         system = sent["messages"][0]
         self.assertEqual(system["role"], "system")
-        self.assertIn(os.path.realpath(self.folder), system["content"])
+        for value in ENV.values():
+            self.assertIn(value, system["content"])
         self.assertIn("approval", system["content"])
+
+    def test_the_environment_is_cleaned_and_has_fallbacks(self):
+        client = ScriptedClient(reply(text="ok"), reply(text="ok"))
+        self.handle(self.request(environment={"folder": "x\x1b[31m\n" + "y" * 500, "os": 7}), client)
+        system = client.calls[0]["messages"][0]["content"]
+        self.assertNotIn("\x1b", system)
+        self.assertNotIn("y" * 200, system)
+        self.assertIn("unknown", system)                   # os: not a string
+        self.assertIn("the system shell", system)          # shell: missing
+
+        self.handle(self.request(request_id="r9", environment="nonsense"), client)
+        self.assertIn("the chosen folder", client.calls[1]["messages"][0]["content"])
+
+    def test_a_folder_path_is_never_needed(self):
+        # The server may be on another computer: an old-style request with a
+        # path in `workspace` is answered the same, and the path is unused.
+        client = ScriptedClient(reply(text="ok"))
+        result = self.handle(self.request(workspace="C:\\nowhere\\at\\all"), client)
+        self.assertEqual(result["status"], "ok")
+        self.assertNotIn("nowhere", client.calls[0]["messages"][0]["content"])
 
     def test_the_mode_picker_does_not_apply(self):
         client = ScriptedClient(reply(text="ok"))
@@ -140,44 +168,6 @@ class TestSimpleTurns(AgentTestCase):
         self.handle(self.request(model="m2"), client)
         self.handle(self.request(model="not-offered", request_id="r9"), client)
         self.assertEqual([c["model"] for c in client.calls], ["m2", None])
-
-    def test_a_read_only_tool_runs_without_asking(self):
-        client = ScriptedClient(reply(call("read_file", path="app.py")), reply(text="It prints hello."))
-        result = self.handle(self.request(), client)
-
-        self.assertEqual(result["status"], "ok")
-        step = result["blocks"][0]
-        self.assertEqual((step["type"], step["name"], step["ok"]), ("tool", "read_file", True))
-        self.assertEqual(step["content"], "Read app.py")
-        self.assertIn("print('hello')", step["output"])
-
-        # The result went back to the model, answering the call by id.
-        second = client.calls[1]["messages"]
-        self.assertEqual(second[-2]["tool_calls"][0]["id"], "c1")
-        self.assertEqual(second[-1]["role"], "tool")
-        self.assertEqual(second[-1]["tool_call_id"], "c1")
-        self.assertIn("print('hello')", second[-1]["content"])
-
-    def test_only_the_answer_and_a_tool_line_are_stored(self):
-        client = ScriptedClient(reply(call("read_file", path="app.py")), reply(text="Done."))
-        self.handle(self.request(), client)
-        self.assertEqual(self.stored(), [
-            ("user", "fix it"),
-            ("assistant", "Done.\n\n[Tools used this turn: Read app.py]"),
-        ])
-        self.assertFalse(self.checkpoint())
-
-    def test_text_alongside_tool_calls_is_shown(self):
-        client = ScriptedClient(reply(call("list_dir"), text="Let me look."), reply(text="Found it."))
-        result = self.handle(self.request(), client)
-        texts = [b["content"] for b in result["blocks"] if b["type"] == "text"]
-        self.assertEqual(texts, ["Let me look.", "Found it."])
-
-    def test_the_heartbeat_keeps_beating(self):
-        client = ScriptedClient(reply(call("list_dir")), reply(call("read_file", path="app.py")),
-                                reply(text="ok"))
-        self.handle(self.request(), client)
-        self.assertEqual(self.beats, 3)
 
     def test_without_a_model_the_stub_answers(self):
         result = self.handle(self.request(), None)
@@ -193,204 +183,154 @@ class TestSimpleTurns(AgentTestCase):
         self.assertEqual(result["blocks"][0]["content"], "chat answer")
 
 
-class TestApproval(AgentTestCase):
-    def pause(self, client=None):
-        client = client or ScriptedClient(
-            reply(call("write_file", path="new.txt", content="hi\n")),
-            reply(text="Created it."),
-        )
-        return client, self.handle(self.request(), client)
-
-    def test_a_change_pauses_the_turn(self):
-        client, result = self.pause()
-        self.assertEqual(result["status"], "needs_approval")
-        card = result["blocks"][-1]
-        self.assertEqual(card["type"], "approval")
-        self.assertEqual((card["kind"], card["content"]), ("diff", "Create new.txt"))
-        self.assertIn("+hi", card["body"])
-        self.assertEqual((card["call_id"], card["resume_of"]), ("c1", "r1"))
-        # Nothing has happened yet.
-        self.assertFalse(os.path.exists(os.path.join(self.folder, "new.txt")))
+class TestToolCalls(AgentTestCase):
+    def test_tool_calls_are_relayed_not_run(self):
+        client = ScriptedClient(reply(call("read_file", path="app.py"), call("write_file", "c2",
+                                      path="new.txt", content="hi"), text="Let me look."))
+        paused = self.ask(client)
+        self.assertEqual(paused["status"], "tool_calls")
+        self.assertEqual(paused["tool_calls"], [
+            {"id": "c1", "name": "read_file", "arguments": {"path": "app.py"}},
+            {"id": "c2", "name": "write_file", "arguments": {"path": "new.txt", "content": "hi"}},
+        ])
+        self.assertEqual(paused["blocks"], [{"type": "text", "content": "Let me look."}])
         self.assertTrue(self.checkpoint())
         self.assertEqual(self.stored(), [("user", "fix it")])
 
-    def test_allow_runs_it_and_the_turn_carries_on(self):
-        client, paused = self.pause()
-        result = self.resume(client, paused, "allow")
+    def test_bad_json_arguments_are_relayed_as_none(self):
+        broken = {"id": "x", "type": "function", "function": {"name": "read_file", "arguments": "{oops"}}
+        paused = self.ask(ScriptedClient(reply(broken)))
+        self.assertEqual(paused["tool_calls"], [{"id": "x", "name": "read_file", "arguments": None}])
 
+    def test_results_go_back_to_the_model_in_its_order(self):
+        client = ScriptedClient(
+            reply(call("read_file", "a", path="x"), call("list_dir", "b"), call("search", "c", pattern="p")),
+            reply(text="Done."),
+        )
+        paused = self.ask(client)
+        # Sent back in a different order: answered in the model's order.
+        result = self.results(client, paused, {"c": "C!", "a": "A!", "b": "B!"})
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(self.read("new.txt"), "hi\n")
-        self.assertEqual(result["blocks"][0]["content"], "Created new.txt")
-        self.assertEqual(result["blocks"][-1]["content"], "Created it.")
-        self.assertEqual(self.stored()[-1],
-                         ("assistant", "Created it.\n\n[Tools used this turn: Created new.txt]"))
+        tool_messages = [m for m in client.calls[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual([(m["tool_call_id"], m["content"]) for m in tool_messages],
+                         [("a", "A!"), ("b", "B!"), ("c", "C!")])
+
+    def test_only_the_answer_and_a_tool_line_are_stored(self):
+        client = ScriptedClient(reply(call("read_file", path="app.py")), reply(text="Done."))
+        paused = self.ask(client)
+        self.results(client, paused, {"c1": "print('hello')"})
+        self.assertEqual(self.stored(), [
+            ("user", "fix it"),
+            ("assistant", "Done.\n\n[Tools used this turn: did c1]"),
+        ])
         self.assertFalse(self.checkpoint())
-        # The model saw its call answered.
-        self.assertEqual(client.calls[1]["messages"][-1]["tool_call_id"], "c1")
 
-    def test_deny_tells_the_model_and_changes_nothing(self):
-        client, paused = self.pause(ScriptedClient(
-            reply(call("write_file", path="new.txt", content="hi\n")),
-            reply(text="Understood, I won't."),
-        ))
-        result = self.resume(client, paused, "deny")
+    def test_a_second_round_pauses_again(self):
+        client = ScriptedClient(reply(call("list_dir", "a")), reply(call("read_file", "b", path="x")),
+                                reply(text="ok"))
+        first = self.ask(client)
+        second = {**self.results(client, first, {"a": "files"}), "request_id": "r2"}
+        self.assertEqual(second["status"], "tool_calls")
+        self.assertEqual([c["id"] for c in second["tool_calls"]], ["b"])
+        final = self.results(client, second, {"b": "text"}, request_id="r3")
+        self.assertEqual(final["status"], "ok")
+        self.assertEqual(self.beats, 3)
 
-        self.assertEqual(result["status"], "ok")
-        self.assertFalse(os.path.exists(os.path.join(self.folder, "new.txt")))
-        self.assertIn("denied", client.calls[1]["messages"][-1]["content"])
-        self.assertEqual(result["blocks"][0]["content"], "Denied: Create new.txt")
-        self.assertFalse(result["blocks"][0]["ok"])
-
-    def test_a_stale_or_repeated_decision_does_nothing(self):
-        client, paused = self.pause()
-        block = paused["blocks"][-1]
-        for resume_of, call_id, decision in (("old", "c1", "allow"), ("r1", "zz", "allow"),
-                                             ("r1", "c1", "maybe")):
+    def test_stale_partial_or_repeated_results_do_nothing(self):
+        client = ScriptedClient(reply(call("list_dir", "a"), call("list_dir", "b")), reply(text="ok"))
+        paused = self.ask(client)
+        bad = [
+            ("old", [{"call_id": "a", "output": ""}, {"call_id": "b", "output": ""}]),   # wrong turn
+            ("r1", [{"call_id": "a", "output": ""}]),                                     # one missing
+            ("r1", [{"call_id": "a", "output": ""}, {"call_id": "b", "output": ""},
+                    {"call_id": "z", "output": ""}]),                                     # one extra
+            ("r1", "not a list"),
+            ("r1", [{"output": "no id"}]),
+        ]
+        for resume_of, results in bad:
             result = self.handle(self.request(prompt="", request_id="rx", resume_of=resume_of,
-                                              approval={"call_id": call_id, "decision": decision}),
-                                 client)
-            self.assertEqual(result["status"], "error", (resume_of, call_id, decision))
-        self.assertFalse(os.path.exists(os.path.join(self.folder, "new.txt")))
+                                              tool_results=results), client)
+            self.assertEqual(result["status"], "error", resume_of)
+            self.assertIn("no longer waiting", result["blocks"][-1]["content"])
+        self.assertEqual(len(client.calls), 1)
+        self.assertTrue(self.checkpoint())                 # still waiting for the real ones
 
-        self.resume(client, paused, "allow")
-        again = self.resume(client, paused, "allow", request_id="r3")
+        self.assertEqual(self.results(client, paused, {"a": "", "b": ""})["status"], "ok")
+        again = self.results(client, paused, {"a": "", "b": ""}, request_id="r3")
         self.assertEqual(again["status"], "error")
-        self.assertIn("no longer waiting", again["blocks"][-1]["content"])
 
-    def test_a_new_message_abandons_the_waiting_change(self):
-        client, _ = self.pause(ScriptedClient(
-            reply(call("write_file", path="new.txt", content="hi\n")),
-            reply(text="Something else."),
-        ))
+    def test_results_are_capped(self):
+        client = ScriptedClient(reply(call("read_file", path="x")), reply(text="ok"))
+        paused = self.ask(client)
+        self.handle(self.request(prompt="", request_id="r2", resume_of="r1", tool_results=[
+            {"call_id": "c1", "output": "x" * 100_000, "summary": "s" * 1000},
+        ]), client)
+        sent = client.calls[1]["messages"][-1]["content"]
+        self.assertLessEqual(len(sent), agent.MAX_RESULT_CHARS)
+        self.assertLessEqual(len(self.stored()[-1][1]), 400)
+        self.assertIsNotNone(paused)
+
+    def test_a_new_message_abandons_the_waiting_calls(self):
+        client = ScriptedClient(reply(call("write_file", path="new.txt", content="hi\n")),
+                                reply(text="Something else."))
+        self.ask(client)
         result = self.handle(self.request("never mind", request_id="r5"), client)
         self.assertEqual(result["status"], "ok")
-        self.assertFalse(os.path.exists(os.path.join(self.folder, "new.txt")))
-        # The abandoned call never reaches the stored conversation.
         self.assertEqual(self.stored(), [("user", "fix it"), ("user", "never mind"),
                                          ("assistant", "Something else.")])
-
-    def test_the_file_changing_while_paused_is_caught(self):
-        client, paused = self.pause()
-        with open(os.path.join(self.folder, "new.txt"), "w") as f:
-            f.write("made by hand meanwhile")
-        result = self.resume(client, paused, "allow")
-        self.assertEqual(self.read("new.txt"), "made by hand meanwhile")
-        self.assertFalse(result["blocks"][0]["ok"])
-        self.assertIn("changed after", client.calls[1]["messages"][-1]["content"])
-
-    def test_calls_after_the_paused_one_run_after_the_decision(self):
-        client = ScriptedClient(
-            reply(call("read_file", "a", path="app.py"),
-                  call("edit_file", "b", path="app.py", old_text="hello", new_text="hi"),
-                  call("read_file", "c", path="app.py")),
-            reply(text="Changed the greeting."),
-        )
-        paused = self.handle(self.request(), client)
-        self.assertEqual([b.get("name") for b in paused["blocks"]], ["read_file", None])
-        self.assertEqual(paused["blocks"][-1]["call_id"], "b")
-
-        result = self.resume(client, paused, "allow")
-        self.assertEqual([b["content"] for b in result["blocks"][:2]], ["Edited app.py", "Read app.py"])
-        self.assertIn("print('hi')", result["blocks"][1]["output"])
-        ids = [m.get("tool_call_id") for m in client.calls[1]["messages"] if m["role"] == "tool"]
-        self.assertEqual(ids, ["a", "b", "c"])
-
-    def test_a_change_that_cannot_be_shown_is_not_asked_about(self):
-        client = ScriptedClient(
-            reply(call("edit_file", path="app.py", old_text="nowhere", new_text="x")),
-            reply(text="Sorry."),
-        )
-        result = self.handle(self.request(), client)
-        self.assertEqual(result["status"], "ok")
-        self.assertNotIn("approval", [b["type"] for b in result["blocks"]])
-        self.assertIn("not found", client.calls[1]["messages"][-1]["content"])
+        # The app's late results for the abandoned turn are refused.
+        late = self.handle(self.request(prompt="", request_id="r6", resume_of="r1",
+                                        tool_results=[{"call_id": "c1", "output": "ok"}]), client)
+        self.assertEqual(late["status"], "error")
 
     def test_the_checkpoint_survives_a_server_restart(self):
-        client, paused = self.pause()
+        client = ScriptedClient(reply(call("list_dir")), reply(text="ok"))
+        paused = self.ask(client)
         self.store = ContextStore(self.store.context_dir, "You are helpful.", 16000, 1024)
-        self.assertEqual(self.resume(client, paused, "allow")["status"], "ok")
-        self.assertEqual(self.read("new.txt"), "hi\n")
+        self.assertEqual(self.results(client, paused, {"c1": "files"})["status"], "ok")
 
-    def test_a_second_change_pauses_again(self):
-        client = ScriptedClient(
-            reply(call("write_file", "w1", path="a.txt", content="a")),
-            reply(call("run_command", "w2", command="echo hi")),
-            reply(text="Both done."),
-        )
-        first = self.handle(self.request(), client)
-        second = self.resume(client, first, "allow")
-        self.assertEqual(second["status"], "needs_approval")
-        self.assertEqual(second["blocks"][-1]["kind"], "command")
-        self.assertEqual(second["blocks"][-1]["resume_of"], "r2")
-        final = self.resume(client, second, "allow", request_id="r3")
-        self.assertEqual(final["status"], "ok")
-        self.assertIn("Ran `echo hi`", self.stored()[-1][1])
+    def test_the_response_carries_the_calls_on_the_wire(self):
+        client = ScriptedClient(reply(call("list_dir")))
+        request = self.request()
+        response = server_main.build_response(request, self.handle(request, client))
+        self.assertEqual(response["status"], "tool_calls")
+        self.assertEqual(response["tool_calls"][0]["name"], "list_dir")
+        self.assertEqual(response["request_id"], "r1")
 
 
 class TestFailures(AgentTestCase):
     def test_a_failed_call_stores_no_assistant_turn(self):
         client = ScriptedClient(reply(call("read_file", path="app.py")), LLMError("network", "down"))
-        result = self.handle(self.request(), client)
+        paused = self.ask(client)
+        result = self.results(client, paused, {"c1": "text"})
         self.assertEqual(result["status"], "error")
-        # What already happened is still shown, then the error.
-        self.assertEqual(result["blocks"][0]["type"], "tool")
         self.assertEqual(result["blocks"][-1]["style"], "error")
         self.assertEqual(self.stored(), [("user", "fix it")])
         self.assertFalse(self.checkpoint())
 
     def test_the_step_limit(self):
         client = ScriptedClient(*[reply(call("list_dir", f"c{i}")) for i in range(10)])
-        result = self.handle(self.request(), client)
+        result = self.ask(client)
+        for i in range(10):
+            if result["status"] != "tool_calls":
+                break
+            result = {**self.results(client, result, {f"c{i}": ""}, request_id=f"n{i}"),
+                      "request_id": f"n{i}"}
         self.assertEqual(result["status"], "error")
         self.assertIn("Stopped after 6 steps", result["blocks"][-1]["content"])
         self.assertEqual(len(client.calls), 6)
         self.assertEqual(self.stored(), [("user", "fix it")])
 
-    def test_a_missing_folder(self):
-        result = self.handle(self.request(workspace=os.path.join(self.tmpdir, "gone")), ScriptedClient())
-        self.assertEqual(result["status"], "error")
-        self.assertIn("does not exist", result["blocks"][-1]["content"])
-
-    def test_an_edit_that_hits_a_missing_folder_still_unwinds(self):
-        # Review finding: the folder check returned before truncate_from, so
-        # the edited turn stayed in context and a later Retry (edit_of = the
-        # failed request) could never find anything to unwind.
+    def test_an_edit_unwinds_like_chat(self):
         self.handle(self.request("old wording", request_id="t"), ScriptedClient(reply(text="old answer")))
-        moved = self.folder + "-moved"
-        os.rename(self.folder, moved)
-        failed = self.handle(self.request("new wording", request_id="e", edit_of="t"), ScriptedClient())
-        self.assertEqual(failed["status"], "error")
-        self.assertEqual(self.stored(), [("user", "new wording")])
-
-        os.rename(moved, self.folder)
-        self.handle(self.request("new wording", request_id="r", edit_of="e"),
+        self.handle(self.request("new wording", request_id="e", edit_of="t"),
                     ScriptedClient(reply(text="new answer")))
         self.assertEqual(self.stored(), [("user", "new wording"), ("assistant", "new answer")])
-
-    def test_a_network_folder_is_refused_without_touching_it(self):
-        result = self.handle(self.request(workspace="\\\\attacker\\share"), ScriptedClient())
-        self.assertEqual(result["status"], "error")
-
-    def test_bad_arguments_and_unknown_tools_are_answers(self):
-        broken = {"id": "x", "type": "function", "function": {"name": "read_file", "arguments": "{oops"}}
-        client = ScriptedClient(reply(broken, call("format_disk", "y")), reply(text="ok"))
-        result = self.handle(self.request(), client)
-        self.assertEqual(result["status"], "ok")
-        answers = [m["content"] for m in client.calls[1]["messages"] if m["role"] == "tool"]
-        self.assertIn("not valid JSON", answers[0])
-        self.assertIn("no tool called", answers[1])
-
-    def test_a_tool_outside_the_folder_is_refused_and_the_turn_goes_on(self):
-        client = ScriptedClient(reply(call("read_file", path="../../secret.txt")), reply(text="Can't."))
-        result = self.handle(self.request(), client)
-        self.assertEqual(result["status"], "ok")
-        self.assertIn("outside the workspace", client.calls[1]["messages"][-1]["content"])
 
 
 class TestBudget(AgentTestCase):
     def test_older_tool_output_is_cut_to_fit(self):
-        with open(os.path.join(self.folder, "big.txt"), "w") as f:
-            f.write("\n".join("x" * 60 for _ in range(300)))
+        big = "\n".join("x" * 60 for _ in range(300))
         self.config["agent"]["budget_tokens"] = 0       # floor: context_budget_tokens
         self.store = ContextStore(self.store.context_dir, "You are helpful.", 9000, 1024)
         self.config["context_budget_tokens"] = 9000
@@ -400,7 +340,9 @@ class TestBudget(AgentTestCase):
             reply(call("read_file", "c", path="big.txt")),
             reply(text="done"),
         )
-        self.handle(self.request(), client)
+        step = self.ask(client)
+        for n, cid in enumerate("abc"):
+            step = {**self.results(client, step, {cid: big}, request_id=f"n{n}"), "request_id": f"n{n}"}
         last = [m for m in client.calls[-1]["messages"] if m["role"] == "tool"]
         self.assertIn("earlier output removed", last[0]["content"])
         self.assertNotIn("earlier output removed", last[-1]["content"])

@@ -116,45 +116,6 @@ def error_blocks(message):
     return [{"type": "box", "content": message, "style": "error"}]
 
 
-# -- Code mode --
-#
-# Two block types only the agent loop (server/agent.py) produces. Like every
-# other block they are data, rendered with textContent: a tool's output is
-# file contents and command output, and must never become markup.
-
-TOOL_OUTPUT_SHOWN = 4_000      # characters of a tool's output kept for display
-
-
-def tool_block(name, summary, ok, output=""):
-    """One step the model took: which tool, what it did, and what came back.
-    `content` is the one-line summary, so a renderer that does not know this
-    type still shows something sensible."""
-    output = str(output or "")
-    if len(output) > TOOL_OUTPUT_SHOWN:
-        output = output[:TOOL_OUTPUT_SHOWN] + f"\n...[{len(output) - TOOL_OUTPUT_SHOWN} more characters]"
-    return {"type": "tool", "name": name, "content": summary, "ok": bool(ok), "output": output}
-
-
-def approval_block(card, call_id, resume_of):
-    """A change waiting for the user's Allow or Deny.
-
-    `card` is tools.preview()'s: title, kind ("diff" / "command"), body, and
-    sometimes a note. `call_id` and `resume_of` are what the app sends back
-    with the decision (message-contract skill, "Resuming a Code turn").
-    """
-    block = {
-        "type": "approval",
-        "content": card["title"],
-        "kind": card["kind"],
-        "body": card["body"],
-        "call_id": call_id,
-        "resume_of": resume_of,
-    }
-    if card.get("note"):
-        block["note"] = card["note"]
-    return block
-
-
 def parse(raw):
     """Split raw model output into blocks. Always returns at least one block."""
     if not raw or not raw.strip():

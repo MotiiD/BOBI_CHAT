@@ -39,24 +39,33 @@ Written by the app into `queue/requests/{request_id}.json`.
     {"name": "notes.py", "size": 1234, "text": "file contents"}
   ],
   "agent":      "chat | code",   // optional; a NAME, "chat" when missing/unknown
-  "workspace":  "C:\\path",      // optional; code only -- the folder it works in
+  "environment": {               // code only: where the tools run, for the prompt
+    "folder": "my-project",      //   the folder's NAME -- never its path
+    "os":     "Windows 11",
+    "shell":  "cmd.exe"
+  },
   "created_at": "ISO-8601 UTC"   // "2024-01-01T00:00:00Z"
 }
 ```
 
 `agent` says what kind of session the turn belongs to. Every session is
-created as one kind and stays it (`Api.new_session(kind)`). `workspace` is
-sent only with `"agent": "code"` and is `""` otherwise. It is the one
-**value** on the wire rather than a name: it names a folder on the machine
-the desktop window runs on, chosen there with the system folder dialog. Three
-things keep that safe:
+created as one kind and stays it (`Api.new_session(kind)`).
 
-- Only an `Api(code_mode=True)` sends it, and only `app/main.py`'s desktop
-  window builds one. Web mode's Apis always send `"chat"` and `""`.
-- `choose_folder`, `set_workspace` and `get_recent_folders` are not on
-  `remote_server`'s allowlist.
-- The server checks the path again (`tools.open_workspace`) before acting on
-  it, and every tool is confined to it (`server/tools.py`).
+A Code session works in a folder on the computer the desktop window runs on,
+and **the tools run there, in the app** (`app/code_runner.py`,
+`app/tools.py`) — the server may be on another computer, reading the queue
+from a shared folder. So the folder's path never goes on the wire: the
+request carries only `environment`, which the server puts into the Code
+system prompt so the model knows the folder's name, the OS and the shell its
+commands run in. The server sanitises each value (printable, ≤ 120 chars) and
+falls back on anything missing.
+
+- Only an `Api(code_mode=True)` sends `"agent": "code"`, and only
+  `app/main.py`'s desktop window builds one. Web mode's Apis always send
+  `"chat"` and no `environment`, and never run a tool.
+- `choose_folder`, `set_workspace`, `get_recent_folders` and `approve` are not
+  on `remote_server`'s allowlist.
+- Every tool is confined to the chosen folder (`app/tools.py`).
 
 There is no `history` field and there must never be one. See
 [Session model](#session-model).
@@ -112,7 +121,7 @@ Written by the server into `queue/responses/{request_id}.json`.
   "request_id": "uuid-v4",       // echoes the originating request
   "client_id":  "uuid-v4",       // echoed; the app rejects anything not its own
   "session_id": "uuid-v4",       // echoed, so the reply lands in the right chat
-  "status":     "ok | error | needs_approval",  // see "Resuming a Code turn"
+  "status":     "ok | error | tool_calls",  // see "Code turns: tool calls and results"
   "blocks": [                    // ordered display blocks; see design-directives
     {"type": "text", "content": "..."}
   ],
@@ -149,56 +158,80 @@ no `spans` key at all. The UI maps each span to an element and sets
 `textContent` — the server never sends markup, so a stray asterisk or angle
 bracket in model output cannot become live markup.
 
-## Resuming a Code turn
+## Code turns: tool calls and results
 
-A Code turn (`"agent": "code"`) can need the user before it can finish:
-`write_file`, `edit_file` and `run_command` only run after they say Allow.
-The server cannot wait for a click — it is one loop serving every queue — so
-it **pauses** the turn instead (`server/agent.py`):
+A Code turn (`"agent": "code"`) is the user's message, then as many rounds as
+the model needs of "ask the model, run its tool calls", until it answers in
+plain text. The server talks to the model; **the app runs the tools**, on the
+computer whose folder they act on. Neither waits on the other: the server is
+one loop serving every queue, so each round is a response and a request
+(`server/agent.py`, `app/code_runner.py`):
 
-1. It saves the turn to `server/context/<session_id>.agent.json` (the
-   checkpoint) and answers with `"status": "needs_approval"`. The blocks are
-   the steps so far, then one `approval` block:
-
-   ```jsonc
-   {"type": "approval",
-    "content": "Edit src/app.py",        // title; the fallback text
-    "kind": "diff | command",
-    "body": "--- a/src/app.py\n+++ ...", // the exact change or command line
-    "note": "...",                       // optional
-    "call_id": "call_abc",               // which call this is
-    "resume_of": "<request_id of THIS response>"}
-   ```
-
-   Steps the model took are `tool` blocks: `{"type": "tool", "name",
-   "content": <one-line summary>, "ok", "output": <first 4000 chars>}`.
-
-2. The app answers with a **resume request** (`Api.approve`): a new
-   `request_id`, `"prompt": ""`, and
+1. The model asks for tools. The server saves the turn to
+   `server/context/<session_id>.agent.json` (the checkpoint) and answers:
 
    ```jsonc
-   "resume_of": "<the paused response's request_id>",
-   "approval": {"call_id": "call_abc", "decision": "allow | deny"}
+   {"status": "tool_calls",
+    "blocks": [...],               // any text the model said alongside; may be []
+    "tool_calls": [                // in the model's order
+      {"id": "call_abc", "name": "read_file", "arguments": {"path": "a.py"}}
+    ]}                             // arguments: null when the model sent bad JSON
    ```
 
-   It carries ids, never the change. The server runs only the call it saved
-   and showed (`tools.run_approved` checks the call digest and that the file
-   is unchanged), or tells the model it was denied. Then it continues the
-   turn, which can end, fail, or pause again with a new `resume_of`.
+2. The app runs them, in order, in a worker thread. Read-only tools
+   (`list_dir`, `read_file`, `search`) just run. `write_file`, `edit_file`
+   and `run_command` first show the user an approval card with the exact
+   diff or command line (`tools.preview`), and run only after Allow
+   (`tools.run_approved` checks it is the same call and the file is
+   unchanged); Deny becomes a result telling the model it was denied. The
+   cards, the steps and the waiting all happen in the app — window 1 only;
+   nothing about them goes on the wire.
 
-3. A resume request that does not match the checkpoint gets an `error`
-   response and changes nothing. That covers an old card, a second click, or
-   a checkpoint already gone. A new ordinary message in the session abandons
-   the paused turn.
+3. With every call answered, the app sends a **resume request**: a new
+   `request_id`, `"prompt": ""`, `"agent": "code"`, and
 
-On the app side the continuation is recorded as another bot message with
-`"turn_of": <the user turn's request_id>`. That is how Retry and `_is_unanswered`
-find the turn it belongs to. The decided card keeps `decision` and
-`resume_request_id`.
+   ```jsonc
+   "resume_of": "<request_id of the tool_calls response>",
+   "tool_results": [
+     {"call_id": "call_abc", "ok": true, "output": "...", "summary": "Read a.py"}
+   ]
+   ```
+
+   The server adds the results in the model's order (`output` capped at
+   20,000 characters, `summary` at 200) and asks the model again. The turn
+   can end, fail, or ask for more tools with a new `tool_calls` response.
+
+4. A resume request whose `resume_of` is not what the checkpoint awaits, or
+   whose call ids are not exactly the pending ones, gets an `error` response
+   and changes nothing. That covers a repeat, results for an abandoned
+   batch, or a checkpoint already gone. A new ordinary message in the session
+   abandons the waiting turn on both sides.
+
+On the app side the batch lives on the `tool_calls` bot message itself while
+it runs (`tool_calls`, `tool_results`, `pending_card`, `batch_folder` — saved
+with the transcript, never sent to the page), with `status` `"tool_calls"`
+(running) → `"needs_approval"` (a card is open) → `"tools_done"` (results
+sent; the message keeps `resume_request_id`) or `"cancelled"` / `"error"`.
+An app closed mid-batch carries on when it opens again — except that an
+allowed call is marked `started` before it runs, and one found started with
+no result is reported to the model as "outcome unknown", never run twice.
+The batch runs in the folder its question was asked in (`batch_folder`),
+whatever the chat points at by then. A `tool_calls` reply for a turn the user
+has since moved on from (a newer question was sent) is recorded as
+cancelled, and its tools are not run. Results name the folder, never its
+path (`code_runner.hide_root`). The server's next answer is
+recorded as another bot message with `"turn_of": <the user turn's
+request_id>`, which is how Retry and `_is_unanswered` find the turn.
+
+`poll_response()` also returns **updates** while the worker runs —
+`{"update": true, "session_id", "request_id", "message", "pending_request_id"}`
+— and a `tool_calls` reply comes back to the page with `pending_request_id`
+so the chat stays busy. Updates are app-internal (Python to its own page);
+they never touch the queue.
 
 Context window 2 stores only the user message and the final answer (plus a
 `[Tools used this turn: ...]` line). Tool calls and results in between live in
-the checkpoint while paused, and are dropped when the turn ends.
+the checkpoint while the app works, and are dropped when the turn ends.
 
 ## File naming
 
@@ -215,10 +248,11 @@ renamed or misnamed file cannot deliver a reply to the wrong window.
 1. `request_id`, `client_id` and `session_id` are UUID v4 strings.
 2. `created_at` is ISO-8601 UTC, ending in `Z`.
 3. `prompt` is a non-empty string. The app strips whitespace and refuses to
-   send an empty prompt. The one exception is a resume request (it carries a
-   decision, not words), whose `prompt` is `""`.
-4. `blocks` is a non-empty list whenever `status` is `"ok"` or
-   `"needs_approval"`; a `needs_approval` response ends in an `approval` block.
+   send an empty prompt. The one exception is a resume request (it carries
+   tool results, not words), whose `prompt` is `""`.
+4. `blocks` is a non-empty list whenever `status` is `"ok"`. A `tool_calls`
+   response may have `[]` (the model said nothing alongside its calls) and
+   always has a non-empty `tool_calls` list.
 5. When `status` is `"error"`, `blocks` still contains at least one block, in
    user-facing language — never a stack trace, an endpoint, or a key.
 6. **Every claimed request gets a response.** If handling crashes, the server

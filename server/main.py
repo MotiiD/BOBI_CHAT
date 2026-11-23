@@ -295,7 +295,7 @@ def call_llm(messages, client, model=None):
 
 
 def build_response(request, result):
-    return {
+    response = {
         "request_id": request["request_id"],
         "client_id": request["client_id"],
         "session_id": request.get("session_id", ""),
@@ -304,6 +304,10 @@ def build_response(request, result):
         "usage": result["usage"],
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    # A Code turn handing tool calls to the app to run (server/agent.py).
+    if result.get("tool_calls") is not None:
+        response["tool_calls"] = result["tool_calls"]
+    return response
 
 
 def write_response(response, responses_dir):
@@ -325,8 +329,8 @@ def handle_request(request, store, client, config=None, on_step=None):
     """Rehydrate context window 2 for this session, call the LLM, persist.
 
     A Code request goes to the agent loop instead (server/agent.py). Without
-    a config there is no Code mode -- the folder, the tools and their limits
-    all come from it -- so such a request is answered as a chat.
+    a config there is no Code mode -- its prompt and limits come from it --
+    so such a request is answered as a chat.
     """
     if config and request.get("agent") == "code":
         return agent.handle(request, store, client, config, on_step)
@@ -421,7 +425,7 @@ def process_requests(config, store, client):
                 f"ctx~{usage['context_tokens']}/{usage['budget_tokens']}tok"
             )
             print(line)
-            if result["status"] not in ("ok", "needs_approval"):
+            if result["status"] not in ("ok", "tool_calls"):
                 log_line(config["log_path"], line)
         except Exception as exc:
             # The request is already claimed, so the app is waiting on a
@@ -598,13 +602,6 @@ def main():
 
 
 if __name__ == "__main__":
-    # A regex search (server/tools.py) runs in a child process started with
-    # multiprocessing's "spawn". Frozen into BOBI-SERVER.exe, that child is
-    # the same executable started again; this line is what makes it run the
-    # search instead of a second server.
-    import multiprocessing
-
-    multiprocessing.freeze_support()
     try:
         main()
     except Exception:

@@ -1,5 +1,6 @@
 import ctypes
 import json
+import multiprocessing
 import os
 import sys
 import threading
@@ -385,6 +386,10 @@ def main():
 
 
 if __name__ == "__main__":
+    # First thing: the Code tools' regex search runs in a "spawn" child
+    # (tools._regex_in_child). In a PyInstaller build that child is this
+    # same exe, and without this call it would open a second BOBI window.
+    multiprocessing.freeze_support()
     try:
         main()
     except Exception:

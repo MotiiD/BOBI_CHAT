@@ -178,8 +178,8 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("notes.txt", echoed)
 
     def test_f_a_code_turn_is_answered(self):
-        # agent/workspace are on the wire from Task 17; the server must answer
-        # them whether or not it acts on them yet.
+        # A Code turn with no LLM endpoint: the server answers with its stub,
+        # from the folder's name alone -- it never needs the path.
         api = Api(
             self.requests_dir, self.responses_dir, "client-e2e", self.history_dir,
             status_path=self.status_path, request_timeout=DEADLINE, code_mode=True,
@@ -304,6 +304,18 @@ class TestCodeEndToEnd(unittest.TestCase):
             time.sleep(0.2)
         self.fail("no response within the deadline")
 
+    def wait_for(self, api, wanted):
+        """Poll until a result matching `wanted` arrives; returns it."""
+        deadline = time.time() + DEADLINE
+        while time.time() < deadline:
+            if self.server.poll() is not None:
+                self.fail(f"server exited early:\n{self.server.stdout.read()}")
+            for result in api.poll_response():
+                if wanted(result):
+                    return result
+            time.sleep(0.2)
+        self.fail("no response within the deadline")
+
     def test_a_change_waits_for_allow_then_happens(self):
         api = Api(self.requests_dir, self.responses_dir, "client-code", self.history_dir,
                   status_path=self.status_path, request_timeout=DEADLINE, code_mode=True)
@@ -311,16 +323,20 @@ class TestCodeEndToEnd(unittest.TestCase):
         api.set_workspace(self.project)
         sent = api.send_prompt("Say hello in a file")
 
-        paused = self.wait_for_reply(api)
-        self.assertEqual(paused["status"], "needs_approval", paused)
-        kinds = [b["type"] for b in paused["blocks"]]
+        # The server relays the model's calls; the app runs them.
+        relayed = self.wait_for(api, lambda r: not r.get("update"))
+        self.assertEqual(relayed["status"], "tool_calls", relayed)
+        self.assertEqual(relayed["pending_request_id"], sent["request_id"])
+        paused = self.wait_for(api, lambda r: r.get("update")
+                               and r["message"]["status"] == "needs_approval")
+        kinds = [b["type"] for b in paused["message"]["blocks"]]
         self.assertEqual(kinds, ["tool", "approval"])
-        self.assertIn("# Demo", paused["blocks"][0]["output"])
-        self.assertIn("+hello from BOBI", paused["blocks"][1]["body"])
+        self.assertIn("# Demo", paused["message"]["blocks"][0]["output"])
+        self.assertIn("+hello from BOBI", paused["message"]["blocks"][1]["body"])
         self.assertFalse(os.path.exists(os.path.join(self.project, "hello.txt")))
 
-        api.approve(paused["request_id"], "allow")
-        final = self.wait_for_reply(api)
+        api.approve(sent["request_id"], "allow")
+        final = self.wait_for(api, lambda r: not r.get("update"))
         self.assertEqual(final["status"], "ok", final)
         self.assertEqual(final["blocks"][-1]["content"], "Read the README and created hello.txt.")
         with open(os.path.join(self.project, "hello.txt"), encoding="utf-8") as f:
@@ -331,6 +347,12 @@ class TestCodeEndToEnd(unittest.TestCase):
         self.assertIn("write_file", [t["function"]["name"] for t in first["tools"]])
         answered = [m["tool_call_id"] for m in second["messages"] if m["role"] == "tool"]
         self.assertEqual(answered, ["t1", "t2"])
+        self.assertIn("# Demo", second["messages"][-2]["content"])
+        # It was told the folder's name -- and the path never left the app.
+        self.assertIn('"project"', first["messages"][0]["content"])
+        for sent_to_model in self.model.received:
+            self.assertNotIn(self.tmpdir, json.dumps(sent_to_model))
+            self.assertNotIn(json.dumps(self.tmpdir)[1:-1], json.dumps(sent_to_model))
 
         # Context window 2: the question and the final answer, nothing between.
         with open(os.path.join(self.tmpdir, "context", sent["session_id"] + ".json"),
@@ -344,7 +366,9 @@ class TestCodeEndToEnd(unittest.TestCase):
         # And the transcript holds the whole turn in order.
         transcript = api.load_session(sent["session_id"])["messages"]
         self.assertEqual([m["role"] for m in transcript], ["user", "bot", "bot"])
-        self.assertEqual(transcript[1]["blocks"][-1]["decision"], "allow")
+        self.assertEqual(transcript[1]["status"], "tools_done")
+        self.assertEqual(transcript[1]["blocks"][1]["decision"], "allow")
+        self.assertEqual(transcript[1]["blocks"][-1]["content"], "Created hello.txt")
         self.assertEqual(transcript[2]["turn_of"], sent["request_id"])
 
 

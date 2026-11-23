@@ -1,38 +1,36 @@
-"""The Code-mode agent loop (HANDOFF Task 20).
+"""The Code-mode agent loop, server side (HANDOFF Tasks 20, 23).
 
 One Code turn is: the user's message, then as many rounds as the model needs
-of "ask the model, run the tools it asked for", until it answers in plain
-text. Tools come from server/tools.py; how to call them safely is spelled out
-in that module's docstring, and this file follows it exactly:
+of "ask the model, have its tool calls run", until it answers in plain text.
 
-    read-only tool          tools.run()
-    tool that changes       tools.preview(); an error card goes straight back
-                            to the model; otherwise the turn PAUSES
+The tools do NOT run here. They act on a folder on the user's computer, and
+this server may be on a different one -- the queue can be a shared folder --
+so they run in the app (app/code_runner.py, app/tools.py), which also asks
+the user before anything that changes a file or runs a command. This module
+only talks to the model and relays:
 
-Pausing is the one new thing on the wire. The server cannot sit and wait for
-a click -- it is a single loop serving every user's queue -- so it saves the
-turn to a checkpoint file and answers with status "needs_approval" and an
-`approval` block. The app answers that with a new request carrying
-`resume_of` + `approval: {call_id, decision}` (message-contract skill,
-"Resuming a Code turn"). Allow runs the call through tools.run_approved(),
-which refuses anything but the exact call on the card; Deny tells the model
-so. Then the loop carries on, and may pause again.
+    model asks for tools  ->  save the turn to a checkpoint, answer
+                              status "tool_calls" with the calls
+    app sends the results ->  a resume request: `resume_of` + `tool_results`
+                              for every pending call; add them, ask again
 
-What context window 2 keeps of all this: the user's message, and the final
-answer with one line recording which tools were used. The tool calls and
-results in between are scratch -- kept in the checkpoint while paused, and
-dropped when the turn ends. A failed LLM call stores no assistant turn, as
-in Chat.
+(message-contract skill, "Code turns: tool calls and results"). The server
+never sees a folder path: the request's `environment` names the folder, the
+OS and the shell for the system prompt, nothing more.
+
+What context window 2 keeps: the user's message, and the final answer with
+one line recording which tools were used. The calls and results in between
+are scratch -- kept in the checkpoint while the app works, dropped when the
+turn ends. A failed LLM call stores no assistant turn, as in Chat.
 """
 
 import json
 import os
-import platform
 import sys
 
 import attachments
 import blocks
-import tools
+import tool_specs
 from context_store import estimate_tokens
 from llm_client import LLMError
 
@@ -48,23 +46,25 @@ DEFAULT_MAX_STEPS = 25
 # contents add up -- and configurable, because it has to fit the model.
 DEFAULT_BUDGET_TOKENS = 64_000
 
+# What the server accepts back from the app, per result: the app caps tool
+# output at 20,000 characters itself; this is the server not trusting that.
+MAX_RESULT_CHARS = 20_000
+MAX_SUMMARY_CHARS = 200
+MAX_ENV_CHARS = 120
+
 SHRUNK_OUTPUT = "\n...[earlier output removed to save space; call the tool again if you need it]"
 
-DEFAULT_SYSTEM_PROMPT = """You are BOBI, a coding agent working in one folder on the user's computer:
-{folder}
+DEFAULT_SYSTEM_PROMPT = """You are BOBI, a coding agent working in one folder on the user's computer, called "{folder}".
 
 Operating system: {os}. Commands run in {shell}.
 
 You have tools to list, read and search the files there, to write and edit files, and to run commands. Reading is free. Writing, editing and running a command each need the user's approval: they see exactly what you propose, and may deny it. If they deny something, do not try the same thing again -- ask, or take another approach.
 
-Work in small, checked steps: read a file before you edit it, keep edits minimal, and use edit_file for changes to existing files. Paths are relative to the folder above.
+Work in small, checked steps: read a file before you edit it, keep edits minimal, and use edit_file for changes to existing files. Paths are relative to that folder.
 
 When you are done, answer briefly: what you found or changed, and anything the user should do next.
 
 Lines in [square brackets] at the end of your earlier replies were added by the app to record which tools you used. Do not write such lines yourself."""
-
-DENIED = ("The user denied this. Do not try the same thing again; ask them, "
-          "or take another approach.")
 
 
 def settings(config):
@@ -87,15 +87,23 @@ def settings(config):
     }
 
 
-def system_prompt(config, ws):
-    """The Code prompt for this folder. Plain replace, not str.format: an
-    owner's own prompt may contain braces."""
-    shell = "cmd.exe" if tools.IS_WINDOWS else "/bin/sh"
+def _env_text(value, fallback):
+    if not isinstance(value, str):
+        return fallback
+    value = "".join(c for c in value if c.isprintable()).strip()
+    return value[:MAX_ENV_CHARS] or fallback
+
+
+def system_prompt(config, environment):
+    """The Code prompt for the app's folder, OS and shell -- as the APP
+    reports them, since that is where the tools run. Plain replace, not
+    str.format: an owner's own prompt may contain braces."""
+    env = environment if isinstance(environment, dict) else {}
     return (
         settings(config)["system_prompt"]
-        .replace("{folder}", ws.root)
-        .replace("{os}", f"{platform.system()} {platform.release()}".strip())
-        .replace("{shell}", shell)
+        .replace("{folder}", _env_text(env.get("folder"), "the chosen folder"))
+        .replace("{os}", _env_text(env.get("os"), "unknown"))
+        .replace("{shell}", _env_text(env.get("shell"), "the system shell"))
     )
 
 
@@ -124,8 +132,8 @@ def _discard_checkpoint(store, session_id):
 # -- Entry point --
 
 def handle(request, store, client, config, on_step=None):
-    """One Code request: a new turn, or a decision that resumes a paused one.
-    Returns {status, blocks, usage} like server/main.handle_request()."""
+    """One Code request: a new turn, or results that resume a waiting one.
+    Returns {status, blocks, usage[, tool_calls]} like main.handle_request()."""
     session_id = request.get("session_id") or request["request_id"]
     if request.get("resume_of"):
         return _resume(request, store, client, config, session_id, on_step)
@@ -149,35 +157,28 @@ def _error(store, context, message, shown=()):
     }
 
 
-def _secret_env(config):
-    return [(config.get("llm") or {}).get("api_key_env") or ""]
+def _resolve_model(config, name):
+    wanted = (name or "").strip()
+    return wanted if wanted in (config.get("llm") or {}).get("models", []) else None
 
 
 def _start(request, store, client, config, session_id, on_step):
-    # A new message abandons any turn that was waiting on a decision: its
-    # pending call was never answered, and its scratch never reaches the
-    # stored conversation.
+    # A new message abandons any turn that was waiting on the app: its calls
+    # were never answered, and its scratch never reaches the stored
+    # conversation.
     _discard_checkpoint(store, session_id)
     context = store.load(session_id)
 
-    # The turn is stored before anything that can fail -- as in Chat -- so a
-    # failure here leaves the context exactly where an LLM failure would: the
-    # edit already unwound, the question kept, and a Retry's edit_of able to
-    # find it.
+    # Stored before anything that can fail -- as in Chat -- so a failure
+    # leaves the context where an LLM failure would: the edit unwound, the
+    # question kept, and a Retry's edit_of able to find it.
     model = _resolve_model(config, request.get("model"))
     store.truncate_from(context, request.get("edit_of"))
     content, shortened = attachments.render(
         request["prompt"], request.get("attachments"), attachments.budget_for(store)
     )
     store.append(context, "user", content, request.get("request_id"))
-    store.save(context)
-
-    try:
-        ws = tools.open_workspace(request.get("workspace"), _secret_env(config))
-    except tools.ToolError as exc:
-        return _error(store, context, str(exc))
-
-    context["system_prompt"] = system_prompt(config, ws)
+    context["system_prompt"] = system_prompt(config, request.get("environment"))
     store.save(context)
 
     if client is None:
@@ -190,133 +191,115 @@ def _start(request, store, client, config, session_id, on_step):
     state = {
         "turn_id": request.get("request_id"),
         "awaiting": None,
-        "workspace": ws.root,
         "model": model,
         "scratch": [],
         "pending": [],
-        "card": None,
         "steps": 0,
         "used": [],
         "shortened": shortened,
     }
-    return _loop(state, request, store, client, config, session_id, ws, context, on_step, [])
+    return _loop(state, request, store, client, config, session_id, context, on_step)
+
+
+def _results_by_id(request):
+    """{call_id: {output, summary}} from a resume request, or None if the
+    field is not a list of well-formed results."""
+    raw = request.get("tool_results")
+    if not isinstance(raw, list):
+        return None
+    results = {}
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("call_id"), str):
+            return None
+        output = item.get("output")
+        summary = item.get("summary")
+        results[item["call_id"]] = {
+            "output": output[:MAX_RESULT_CHARS] if isinstance(output, str) else "",
+            "summary": summary[:MAX_SUMMARY_CHARS] if isinstance(summary, str) else "",
+        }
+    return results
 
 
 def _resume(request, store, client, config, session_id, on_step):
     context = store.load(session_id)
     state = _load_checkpoint(store, session_id)
-    approval = request.get("approval") if isinstance(request.get("approval"), dict) else {}
-    decision = approval.get("decision")
+    results = _results_by_id(request)
+    pending_ids = [c.get("id") for c in (state or {}).get("pending") or []]
 
     if (
         state is None
         or state.get("awaiting") != request.get("resume_of")
-        or not state.get("pending")
-        or state["pending"][0].get("id") != approval.get("call_id")
-        or decision not in ("allow", "deny")
+        or not pending_ids
+        or results is None
+        or set(results) != set(pending_ids)
     ):
-        # An old card, a second click, or a server that lost the checkpoint.
-        # Nothing is run and nothing is stored.
+        # Results for an old batch, a repeat, or a server that lost the
+        # checkpoint. Nothing is added and nothing is stored.
         return _error(
             store, context,
-            "This change is no longer waiting for a decision. Send your request again.",
+            "This step of the Code turn is no longer waiting. Send your request again.",
         )
 
-    try:
-        ws = tools.open_workspace(state["workspace"], _secret_env(config))
-    except tools.ToolError as exc:
-        _discard_checkpoint(store, session_id)
-        return _error(store, context, str(exc))
-
-    call = state["pending"].pop(0)
-    card = state.get("card") or {}
-    if decision == "allow":
-        result = tools.run_approved(ws, call["name"], call["arguments"], card)
-    else:
-        result = tools.ToolResult(False, DENIED, f"Denied: {card.get('title') or call['name']}")
-    state["card"] = None
+    # In the order the model asked, whatever order they arrived in: every
+    # call answered, by id, before the model is asked again.
+    for call in state["pending"]:
+        result = results[call["id"]]
+        state["scratch"].append(client.tool_result_message(call, result["output"]))
+        if result["summary"]:
+            state["used"].append(result["summary"])
+    state["pending"] = []
     state["awaiting"] = None
-
-    shown = []
-    _record(state, client, call, result, shown)
-    return _loop(state, request, store, client, config, session_id, ws, context, on_step, shown)
-
-
-def _resolve_model(config, name):
-    wanted = (name or "").strip()
-    return wanted if wanted in (config.get("llm") or {}).get("models", []) else None
+    return _loop(state, request, store, client, config, session_id, context, on_step)
 
 
 # -- The loop --
 
-def _record(state, client, call, result, shown):
-    """A finished call: its result goes back to the model, a step to the user."""
-    state["scratch"].append(client.tool_result_message(call, result.output))
-    shown.append(blocks.tool_block(call["name"], result.summary, result.ok, result.output))
-    state["used"].append(result.summary)
-
-
-def _loop(state, request, store, client, config, session_id, ws, context, on_step, shown):
+def _loop(state, request, store, client, config, session_id, context, on_step):
     limits = settings(config)
-    definitions = tools.definitions()
+    definitions = tool_specs.definitions()
 
-    while True:
-        # Answer every call of the last reply, in order; stop at the first
-        # one that needs the user.
-        while state["pending"]:
-            call = state["pending"][0]
-            if not tools.needs_approval(call["name"]):
-                result = tools.run(ws, call["name"], call["arguments"])
-            else:
-                card = tools.preview(ws, call["name"], call["arguments"])
-                if card["kind"] != "error":
-                    state["card"] = card
-                    state["awaiting"] = request["request_id"]
-                    _save_checkpoint(store, session_id, state)
-                    shown.append(blocks.approval_block(card, call["id"], request["request_id"]))
-                    return {"status": "needs_approval", "blocks": shown,
-                            "usage": _usage(store, context)}
-                # Nothing the user could approve: the model hears why.
-                result = tools.ToolResult(False, f"Error: {card['body']}",
-                                          f"{call['name']}: {card['body']}")
-            state["pending"].pop(0)
-            _record(state, client, call, result, shown)
+    if state["steps"] >= limits["max_steps"]:
+        _discard_checkpoint(store, session_id)
+        return _error(
+            store, context,
+            f"Stopped after {limits['max_steps']} steps without a final answer. "
+            "Try again with a smaller task.",
+        )
 
-        if state["steps"] >= limits["max_steps"]:
-            _discard_checkpoint(store, session_id)
-            return _error(
-                store, context,
-                f"Stopped after {limits['max_steps']} steps without a final answer. "
-                "Try again with a smaller task.", shown,
-            )
+    if on_step:
+        on_step()
+    messages = _fit(store.to_llm_messages(context), state["scratch"], definitions,
+                    limits["budget_tokens"] - store.reserve_output_tokens)
+    try:
+        reply = client.complete_with_tools(messages, definitions, state["model"])
+    except LLMError as error:
+        # The user turn stays (it was saved when the turn began); nothing the
+        # model "said" is stored, exactly as in Chat.
+        _discard_checkpoint(store, session_id)
+        print(f"  LLM call failed [{error.kind}] -- {error}")
+        return _error(store, context, error.user_message())
 
-        if on_step:
-            on_step()
-        messages = _fit(store.to_llm_messages(context), state["scratch"], definitions,
-                        limits["budget_tokens"] - store.reserve_output_tokens)
-        try:
-            reply = client.complete_with_tools(messages, definitions, state["model"])
-        except LLMError as error:
-            # The user turn stays (it was saved when the turn began); nothing
-            # the model "said" is stored, exactly as in Chat.
-            _discard_checkpoint(store, session_id)
-            print(f"  LLM call failed [{error.kind}] -- {error}")
-            return _error(store, context, error.user_message(), shown)
+    state["steps"] += 1
+    state["scratch"].append(reply["assistant_message"])
+    if not reply["tool_calls"]:
+        return _finish(state, store, session_id, context, reply["text"])
 
-        state["steps"] += 1
-        state["scratch"].append(reply["assistant_message"])
-        if not reply["tool_calls"]:
-            return _finish(state, store, session_id, context, reply["text"], shown)
-
-        if reply["text"].strip():
-            shown.extend(blocks.parse(reply["text"]))
-        state["pending"] = [
-            {"id": c["id"], "name": c["name"], "arguments": c["arguments"]}
-            for c in reply["tool_calls"]
-        ]
+    # Hand the calls to the app, and wait for its results in a new request.
+    state["pending"] = [
+        {"id": c["id"], "name": c["name"], "arguments": c["arguments"]}
+        for c in reply["tool_calls"]
+    ]
+    state["awaiting"] = request["request_id"]
+    _save_checkpoint(store, session_id, state)
+    return {
+        "status": "tool_calls",
+        "blocks": blocks.parse(reply["text"]) if reply["text"].strip() else [],
+        "tool_calls": state["pending"],
+        "usage": _usage(store, context),
+    }
 
 
-def _finish(state, store, session_id, context, answer, shown):
+def _finish(state, store, session_id, context, answer):
     stored = answer
     if state["used"]:
         stored += "\n\n[Tools used this turn: " + "; ".join(state["used"]) + "]"
@@ -324,7 +307,7 @@ def _finish(state, store, session_id, context, answer, shown):
     store.save(context)
     _discard_checkpoint(store, session_id)
 
-    final = shown + blocks.parse(answer)
+    final = blocks.parse(answer)
     if state.get("shortened"):
         final.append(attachments.shortened_note(state["shortened"]))
     return {"status": "ok", "blocks": final, "usage": _usage(store, context)}

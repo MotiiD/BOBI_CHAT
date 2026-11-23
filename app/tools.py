@@ -1,4 +1,8 @@
-"""The tools a Code turn can use, confined to one folder (HANDOFF Task 19).
+"""The tools a Code turn can use, confined to one folder (HANDOFF Tasks 19, 23).
+
+They run in the APP, on the computer where the folder is -- never in the LLM
+server, which may be on another machine (Task 23). The server only relays
+the model's calls; app/code_runner.py executes them here.
 
 Six tools, in two groups:
 
@@ -9,7 +13,7 @@ The split is the owner's decision (HANDOFF v2, "Decisions"): looking is free,
 changing anything -- a file, or the world, by running a command -- is asked
 first. needs_approval() is the one place that says which is which.
 
-How the agent loop (Task 20) must use this module:
+How app/code_runner.py must use this module:
 
     if not needs_approval(name):            run(ws, name, args)
     else:
@@ -52,6 +56,7 @@ import json
 import math
 import multiprocessing
 import os
+import platform
 import re
 import shutil
 import stat
@@ -265,10 +270,11 @@ def _follow(base, parts):
 # -- The workspace --
 
 def open_workspace(path, secret_env=()):
-    """A Workspace for a folder named on the wire, or ToolError.
+    """A Workspace for a Code session's folder, or ToolError.
 
-    The app has already checked this folder (api.clean_folder); this is the
-    server checking it again, because a request file is only JSON on disk.
+    The app checked this folder when it was chosen (api.clean_folder); it is
+    checked again each time, because it may have been moved or deleted since.
+    No message here names the path: they can reach the model.
     """
     if not isinstance(path, str) or not path.strip():
         raise ToolError("No folder was chosen for this Code session.")
@@ -351,8 +357,12 @@ class Workspace:
         return real
 
     def _outside(self, path):
+        # The folder's NAME, never its path: this text goes to the model,
+        # through a server that may be on another computer.
+        name = os.path.basename(self.root.rstrip("\\/")) or "the chosen folder"
         return ToolError(
-            f"'{path}' is outside the workspace. Tools can only use files inside {self.root}."
+            f"'{path}' is outside the workspace. Tools can only use files inside "
+            f"the folder '{name}', with paths relative to it."
         )
 
     def _lexically_inside(self, lexical):
@@ -701,7 +711,7 @@ def _regex_worker(conn, root, start, pattern, glob):
         matcher = re.compile(pattern)
         conn.send(_scan(Workspace(root), start, matcher.search, glob, REGEX_SECONDS + 5))
     except Exception as exc:
-        conn.send(([], f"the search failed: {exc}"))
+        conn.send(([], f"the search failed ({type(exc).__name__})"))
     finally:
         conn.close()
 
@@ -715,7 +725,7 @@ def _regex_in_child(root, start, pattern, glob):
     try:
         worker.start()
     except OSError as exc:
-        raise ToolError(f"A regular-expression search could not start ({exc}); search for plain text.")
+        raise ToolError("A regular-expression search could not start; search for plain text.")
     send.close()
     try:
         if receive.poll(REGEX_SECONDS):
@@ -902,7 +912,8 @@ def run_command(ws, command, timeout=None):
             **options,
         )
     except OSError as exc:
-        return _failed(f"The command could not be started: {exc}", "Command could not start")
+        return _failed(f"The command could not be started: {exc.strerror or type(exc).__name__}",
+                       "Command could not start")
     job = None
     if IS_WINDOWS:
         job = _JobObject.attach(proc)
@@ -1169,10 +1180,10 @@ TOOLS = {
         "run": run_command,
         "approval": True,
         "description": (
-            f"Run one shell command line ({_SHELL}) in the workspace folder and return its "
-            "output. The user is asked to approve first. Nothing can be typed into it, and "
-            "anything it starts is stopped when it finishes, so do not run interactive "
-            "programs or background servers."
+            "Run one shell command line (the shell named in the system prompt) in the "
+            "workspace folder and return its output. The user is asked to approve first. "
+            "Nothing can be typed into it, and anything it starts is stopped when it "
+            "finishes, so do not run interactive programs or background servers."
         ),
         "parameters": {
             "command": {"type": "string", "description": f"One command line, at most {COMMAND_MAX_CHARS} characters."},
@@ -1184,7 +1195,12 @@ TOOLS = {
 
 
 def definitions():
-    """The tools, as the OpenAI function definitions an LLM client sends."""
+    """The tools, as OpenAI function definitions.
+
+    The LLM server sends its own copy of these to the model
+    (server/tool_specs.py) -- the two halves share no code but the queue.
+    tests/test_code_runner.py pins the two to each other.
+    """
     return [
         {
             "type": "function",
@@ -1200,6 +1216,17 @@ def definitions():
         }
         for name, spec in TOOLS.items()
     ]
+
+
+def environment(ws):
+    """What the model is told about where it works: folder NAME, OS, shell.
+    Never the full path -- the server has no use for one, and it may be on
+    another machine."""
+    return {
+        "folder": os.path.basename(ws.root.rstrip("\\/")) or ws.root,
+        "os": f"{platform.system()} {platform.release()}".strip(),
+        "shell": _SHELL,
+    }
 
 
 def needs_approval(name):
@@ -1280,7 +1307,7 @@ def _run(ws, name, arguments):
     except ToolError as exc:
         return _failed(str(exc), f"{name}: {exc}")
     except OSError as exc:
-        return _failed(f"{name} failed: {exc.strerror or exc}", f"{name} failed")
+        return _failed(f"{name} failed: {exc.strerror or type(exc).__name__}", f"{name} failed")
     except Exception as exc:
         return _failed(f"{name} failed unexpectedly ({type(exc).__name__}).", f"{name} failed")
 
@@ -1376,7 +1403,8 @@ def preview(ws, name, arguments):
     except ToolError as exc:
         return {"title": name, "kind": "error", "body": str(exc)}
     except OSError as exc:
-        return {"title": name, "kind": "error", "body": f"Cannot preview this: {exc.strerror or exc}"}
+        return {"title": name, "kind": "error",
+                "body": f"Cannot preview this: {exc.strerror or type(exc).__name__}"}
     except Exception as exc:
         return {"title": name, "kind": "error", "body": f"Cannot preview this ({type(exc).__name__})."}
 

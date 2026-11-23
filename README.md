@@ -162,8 +162,12 @@ of its logic.
   to choose a folder on this machine. In a Code session the model can list,
   read and search the folder on its own; writing a file, editing one, or
   running a command waits for your **Allow** (it shows you the exact diff or
-  command first). Settings live under `agent` in `server/config.json`:
-  `max_steps` (25), `budget_tokens` (64000) and an optional `system_prompt`.
+  command first). The tools run in the app, on this computer, so the LLM
+  server can be on another one: it relays the model's calls and never sees
+  the folder's path, only its name. Settings live under `agent` in
+  `server/config.json`: `max_steps` (25), `budget_tokens` (64000) and an
+  optional `system_prompt` (`{folder}`, `{os}` and `{shell}` are filled in
+  from the app's computer).
 - Right-to-left languages (Hebrew, Arabic) lay out correctly — the composer,
   bubbles, and rendered blocks all pick direction per-message rather than
   assuming left-to-right.
@@ -424,7 +428,7 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-640 tests (30 skipped where `openai` is not installed, plus a few
+661 tests (30 skipped where `openai` is not installed, plus a few
 POSIX-only cases on Windows), standard library only, no network access
 required.
 
@@ -438,12 +442,13 @@ required.
 | `test_app_features.py` | Server status (including the grace window that keeps one late heartbeat from reading as an outage), rename, delete, retry, editing an earlier question (including that a queue failure leaves the conversation intact and that a late answer to the replaced turn is discarded), client-side request expiry, and answers that arrive while the app is closed |
 | `test_remote_server.py` | Web mode as a server: static files, path-escape refusal, the method allowlist, profile routing and isolation, and that a body of arbitrary bytes is a clean 400 rather than a dropped connection |
 | `test_profiles.py` | The profile registry: creation rules, persistence, a corrupt index, and one `Api` (with its own history and `client_id`) per profile |
-| `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge -- a chat turn, an attached file, and a whole Code turn (a scripted model over HTTP, a pause for Allow, the file written) |
+| `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge -- a chat turn, an attached file, and a whole Code turn (a scripted model over HTTP, the calls relayed to the app, a card, Allow, the file written by the app, and no folder path ever reaching the model) |
 | `test_launcher.py` | The startup window's logic: heartbeat freshness, finding and starting the LLM server, stopping only the one it started (whole process tree), the remembered choice |
 | `test_attachments.py` | Attaching files: what counts as text, size and count limits, the shared staging budget, what the request and the transcript carry, Retry/Edit/Delete |
-| `test_code_mode.py` | Chat/Code sessions, the folder a Code session works in, recent folders, Allow/Deny from the app |
+| `test_code_mode.py` | Chat/Code sessions, the folder a Code session works in, recent folders, what a Code request carries (the folder's name, never its path) |
 | `test_tools.py` | The Code tools and their confinement to the folder -- every security-review finding is a test here |
-| `test_agent.py` | The Code agent loop: steps, pausing for approval, resuming, denial, the step limit, failures |
+| `test_code_runner.py` | Running a Code turn's tool calls in the app: steps, Allow/Deny, a file changed while waiting, Stop, a new message, restart mid-batch, bad calls, the server's tool list matching the app's |
+| `test_agent.py` | The server's Code loop: relaying tool calls, accepting only the awaited results, their order and caps, the step limit, failures |
 
 `test_end_to_end.py` is the one that catches what unit tests structurally
 cannot: a config key read but never written, an import that only resolves from
@@ -541,6 +546,8 @@ app/                  Chat app -- a desktop window and/or a web server
   launcher.py         The startup window: Local agent / Web server, starts the LLM server
   api.py              The methods both transports call: sessions, send/poll, status,
                       attachments, Chat/Code sessions and folders, Allow/Deny
+  code_runner.py      Code mode: runs the model's tool calls here, asks before changes
+  tools.py            Code mode: the tools, confined to the chosen folder
   remote_server.py    Web mode: static files + /api/ over HTTP
   profiles.py         Web mode: one history and one client_id per person
   config.json         App config (launcher, dirs, client_id, llm_server, web)
@@ -549,8 +556,8 @@ contract/             Shared code imported by BOTH halves
   queue_io.py         Atomic write / claim / read -- the rule that must not drift
 server/               Queue watcher
   main.py             Entry point, poll loop, heartbeat, request handling
-  agent.py            Code mode: the tool loop, pausing for approval, resuming
-  tools.py            Code mode: the tools, confined to the chosen folder
+  agent.py            Code mode: the model loop; relays tool calls to the app
+  tool_specs.py       Code mode: the tool definitions offered to the model
   attachments.py      Attached files -> the user message, within a budget
   context_store.py    Context window 2: the LLM conversation context
   llm_client.py       HTTP client for the LLM (ADAPTER methods to fill in)
@@ -565,7 +572,7 @@ queue/                Folder-based message queue
 packaging/            build.py (all three builds) and installer.nsi (NSIS)
 dist/, build/         Build output and scratch (gitignored; see "Packaging")
 history/              Session history (one JSON file per session)
-tests/                640 tests
+tests/                661 tests
 .vscode/tasks.json    Build tasks: one-file, folder, installer
 .github/skills/       Implementation contracts (message shapes, queue rules,
                       LLM adapter, block rendering, packaging, planning)

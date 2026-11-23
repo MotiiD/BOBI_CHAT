@@ -1,4 +1,7 @@
-"""Tests for server/tools.py: the Code tools and the folder they are held to.
+"""Tests for app/tools.py: the Code tools and the folder they are held to.
+
+The tools run in the app, on the computer whose folder they act on; the
+server only relays the model's calls (Task 23).
 
 Confinement first, because it is the security boundary for every file tool:
 nothing a model writes as a path may reach outside the workspace, however it
@@ -16,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
 import tools
 from tools import ToolError, Workspace, open_workspace

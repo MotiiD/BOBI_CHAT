@@ -13,7 +13,7 @@ states what "done" means and how to prove it.
 ## 0. Orientation — do this first, it is 15 minutes
 
 ```
-python -m unittest discover -s tests      # 640 tests (30 skipped), must be green before you touch anything
+python -m unittest discover -s tests      # 661 tests (30 skipped), must be green before you touch anything
 python server/main.py                     # terminal 1
 python app/main.py                        # terminal 2  (needs: pip install pywebview)
 ```
@@ -752,6 +752,10 @@ must call it**:
 regression test). Suite: **595 run, OK (30 skipped)**.
 
 ### Task 20 — Agent loop with approvals ✅ Done
+*(Superseded in part by Task 23: the tools, the cards and Allow/Deny moved to
+the app; the server now relays `tool_calls`. Kept here as the history of
+what was built first.)*
+
 `server/agent.py`; a tool needing approval saves loop state and answers
 `needs_approval`; `resume_of` continues. Only the final answer goes into
 window 2; an LLM failure mid-loop stores no assistant turn.
@@ -875,6 +879,76 @@ As built:
 
 **Done:** `tests/test_launcher.py` (+2). Suite: **640 run, OK (30 skipped)**.
 
+### Task 23 — Run the Code tools in the app, not the server ✅ Done
+
+Code mode assumed the app and the server share one PC. They need not: the
+queue can be a shared folder, with the server on another machine. Then the
+server opened the app's folder path on **its own** disk: either "folder does
+not exist", or worse, the server's own files of the same name.
+
+Decision (owner): the tools move to the app, one design for one PC or two.
+
+- **Server** (`server/agent.py`): only talks to the model. When the model
+  calls tools it saves the turn (as for approvals before) and answers
+  `status: "tool_calls"` with `tool_calls: [{id, name, arguments}]`. A
+  resume request carries `tool_results: [{call_id, ok, output, summary}]`
+  for every pending call, and the loop continues. Tool definitions sent to
+  the model live in `server/tool_specs.py`; a test pins them to the app's.
+  The server never sees a folder path: the request carries
+  `environment: {folder: <name>, os, shell}` for the system prompt only.
+- **App**: `server/tools.py` moves to `app/tools.py` unchanged (the three
+  security reviews still hold). `app/code_runner.py` is a worker thread that
+  runs a batch: read-only tools at once, approval tools via `preview()` →
+  the card, then `run_approved()` after Allow. It then sends the results,
+  showing each step as it happens. `Api` gets a lock, since the worker and
+  the bridge threads both touch sessions. Unfinished batches resume when
+  the app restarts.
+- **Wire**: the `workspace` path and `approval` leave the request;
+  `environment`, `tool_results` and the `tool_calls` status arrive. The
+  path was the one value on the wire, and now it is gone.
+- Web mode stays Chat only.
+
+Done when: `test_agent.py` (server protocol), `test_code_runner.py` (app
+execution), `test_tools.py` from `app/`, and `TestCodeEndToEnd` (real server
+process, tools run by the app's worker, Allow, file written) all pass.
+
+As built:
+- `app/tools.py` is the old server module with path-free messages (an
+  "outside the workspace" error names the folder, not its path) and
+  `environment(ws)`. `server/tool_specs.py` is a copy of the definitions.
+- `app/code_runner.py`: `CodeRunner` (one worker thread per `Api`; the
+  `Api` lock is held only while a message is read or changed, never while a
+  tool runs), `tool_block` / `approval_block` (moved from `server/blocks.py`),
+  `clean_calls` (≤ 20 calls, unique string ids), `hide_root`.
+- `app/api.py`: `_locked` on every bridge method (it copies
+  `__signature__`, because pywebview names the JS parameters from it);
+  `_record_reply` turns a `tool_calls` reply into a batch; `poll_response`
+  returns worker `update`s first, then replies; `approve` resubmits the
+  batch; `cancel` stops a running batch, or the results request if the page
+  has not caught up yet; `_resume_tool_batches` on start.
+- `app/web/app.js`: `applyUpdate` / `upsertMessage` replace a Code reply in
+  place; `pending_request_id` keeps the chat busy while tools run;
+  `state.stopped` ignores late updates after Stop.
+- `app/main.py` calls `multiprocessing.freeze_support()` first (the regex
+  search's child is now `BOBI.exe`); `server/main.py` no longer does.
+- A code review found five problems, all fixed with regression tests
+  (`TestReviewFindings`): the folder path leaking through an error message;
+  a folder switch while a card waited (the batch is now pinned to the folder
+  its question was asked in); an allowed command run twice after a crash
+  (`started` is saved before it runs); Stop in the moment after results go
+  out; and tool calls for an older turn arriving after a restart.
+- Checked in a browser with the real `Api` behind an HTTP bridge and a
+  scripted server: steps appearing one by one, the card, Allow, Deny, a
+  failed command, and Stop during a running command (no results sent).
+- Not done: a packaged build was not rebuilt and re-tested for this task
+  (packaging gotcha 12: check the regex search in a frozen `BOBI.exe`).
+  Stop does not kill a command that is already running; it finishes, and
+  its result is dropped.
+
+**Done:** `tests/test_code_runner.py` (new), `tests/test_agent.py`
+(rewritten), and updates to `test_code_mode.py`, `test_tools.py`,
+`test_blocks.py` and `test_end_to_end.py`. Suite: **661 run, OK (30 skipped)**.
+
 **Out of scope for v2:** images/PDF, Code mode over the web, streaming,
 git integration, "always allow" per tool.
 
@@ -892,11 +966,12 @@ git integration, "always allow" per tool.
 - [x] Task 12 — transport marker replaces both failed inferences; profiles reverted out of app mode.
 - [x] Task 13 — `OpenAIClient`, opt-in via `llm.use_openai_api`, same retry/error contract as `LLMClient`.
 - [x] Tasks 14–22 (v2) — launcher, composer, attachments, Chat/Code, tool calls, confined tools, agent loop with approvals, their UI, and the three builds.
+- [x] Task 23 — the Code tools run in the app, so the LLM server can be on another PC.
 - [ ] Task 2 — real tokenizer.
 - [ ] Task 3 — real summarization on eviction.
 - [ ] Task 5 — cap prompt length.
 - [ ] Task 7 — sweep responses for dead clients *(optional)*.
-- [x] `python -m unittest discover -s tests` green (640 tests, 30 skipped).
+- [x] `python -m unittest discover -s tests` green (661 tests, 30 skipped).
 - [x] Web mode driven for real: two profiles, separate histories, separate
       `client_id`s in the queue, neither seeing the other's chats.
 - [x] Two terminals, real model, a multi-turn conversation that demonstrably
@@ -939,6 +1014,6 @@ git integration, "always allow" per tool.
 | How to wire the LLM, the model/mode picker | `.github/skills/llm-api/SKILL.md` |
 | What a block is, how it renders, inline spans | `.github/skills/design-directives/SKILL.md` |
 | Building the executables and the installer, and why each flag is there | `.github/skills/packaging/SKILL.md`, `packaging/build.py` |
-| Code mode: the tools, the loop, Allow/Deny on the wire | `server/tools.py` and `server/agent.py` docstrings; message-contract skill, "Resuming a Code turn" |
+| Code mode: the tools, the loop, Allow/Deny, tool calls on the wire | `app/tools.py`, `app/code_runner.py` and `server/agent.py` docstrings; message-contract skill, "Code turns: tool calls and results" |
 | Why the context is bounded the way it is | `README.md`, "Compaction budgets tokens" |
 | The original plan and phases | `PROJECT-PLAN.md` |

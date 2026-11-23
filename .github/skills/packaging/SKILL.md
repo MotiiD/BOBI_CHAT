@@ -224,11 +224,14 @@ then `taskkill /F /T`, and clears the heartbeat if any of those pids wrote it
 ### 12. The regex search needs `freeze_support()`
 
 Code mode's regex search runs in a `multiprocessing` "spawn" child so a
-catastrophic pattern can be killed (`server/tools.py`). Frozen, that child is
-`BOBI-SERVER.exe` started again; `multiprocessing.freeze_support()` at the top
-of `server/main.py`'s `__main__` block is what makes it run the search
-instead of a second server. Verified in both build kinds: a backtracking
-pattern was stopped after 10 s and the turn carried on.
+catastrophic pattern can be killed (`app/tools.py`). The tools run in the
+APP (Task 23), so frozen, that child is `BOBI.exe` started again;
+`multiprocessing.freeze_support()` at the top of `app/main.py`'s `__main__`
+block is what makes it run the search instead of opening a second BOBI
+window. (Before Task 23 the tools ran in the server, and the call was in
+`server/main.py`; there it was verified in both build kinds -- a
+backtracking pattern stopped after 10 s and the turn carried on. Re-check it
+in a packaged app build.)
 
 ### 13. Windows Defender and `Bearfoos.B!ml`
 
