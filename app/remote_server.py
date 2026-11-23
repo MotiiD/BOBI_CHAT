@@ -169,6 +169,7 @@ def _make_handler(profiles, web_dir, log):
 
         def do_POST(self):
             if not self.path.startswith("/api/"):
+                self._discard_body()
                 self._send_json(404, {"error": "not found"})
                 return
 
@@ -182,6 +183,7 @@ def _make_handler(profiles, web_dir, log):
             # happen to be visiting.
             content_type = (self.headers.get("Content-Type") or "").split(";")[0]
             if content_type.strip().lower() != "application/json":
+                self._discard_body()
                 self._send_json(415, {"error": "expected application/json"})
                 return
 
@@ -223,6 +225,26 @@ def _make_handler(profiles, web_dir, log):
             # an unread body cannot be mistaken for the next request.
             self.close_connection = True
             self._send_json(status, {"error": message})
+
+        def _discard_body(self):
+            """Read and drop a small body before refusing a request.
+
+            Closing a socket with unread bytes in it makes Windows reset the
+            connection, and a reset can overtake the reply: the caller sees
+            "connection aborted" instead of the status explaining why. A body
+            too big to be worth reading is left, and the connection closed.
+            """
+            try:
+                length = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                length = -1
+            if 0 < length <= MAX_SMALL_BODY_BYTES:
+                try:
+                    self._read_body(length)
+                except OSError:
+                    pass
+            elif length:
+                self.close_connection = True
 
         def _read_body(self, length):
             """Read exactly `length` bytes, growing only as they arrive.

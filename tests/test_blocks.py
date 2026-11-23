@@ -261,5 +261,44 @@ class TestErrorBlocks(unittest.TestCase):
         )
 
 
+class TestCodeBlocks(unittest.TestCase):
+    """The two block types the Code agent loop emits (design-directives)."""
+
+    def test_a_tool_step(self):
+        self.assertEqual(
+            blocks.tool_block("read_file", "Read app.py", True, "1  x = 1"),
+            {"type": "tool", "name": "read_file", "content": "Read app.py",
+             "ok": True, "output": "1  x = 1"},
+        )
+
+    def test_tool_output_is_kept_short(self):
+        block = blocks.tool_block("run_command", "Ran `x`", False, "y" * 10_000)
+        self.assertLessEqual(len(block["output"]), blocks.TOOL_OUTPUT_SHOWN + 40)
+        self.assertIn("more characters", block["output"])
+        self.assertIs(block["ok"], False)
+
+    def test_an_approval_card(self):
+        card = {"title": "Edit a.py", "kind": "diff", "body": "-x\n+y", "fingerprint": "f", "call": "c"}
+        block = blocks.approval_block(card, "call_1", "req_1")
+        self.assertEqual(block, {"type": "approval", "content": "Edit a.py", "kind": "diff",
+                                 "body": "-x\n+y", "call_id": "call_1", "resume_of": "req_1"})
+
+    def test_the_card_never_carries_what_the_server_checks_against(self):
+        # The fingerprint and call digest stay in the server's checkpoint; the
+        # page only needs what to show and which ids to send back.
+        card = {"title": "t", "kind": "command", "body": "ls", "note": "n",
+                "fingerprint": "secret-ish", "call": "digest"}
+        block = blocks.approval_block(card, "c", "r")
+        self.assertEqual(block["note"], "n")
+        self.assertNotIn("fingerprint", block)
+        self.assertNotIn("call", block)
+
+    def test_both_have_content_for_search_and_old_renderers(self):
+        for block in (blocks.tool_block("list_dir", "Listed .", True),
+                      blocks.approval_block({"title": "Run", "kind": "command", "body": "ls"}, "c", "r")):
+            self.assertIsInstance(block["content"], str)
+            self.assertTrue(block["content"])
+
+
 if __name__ == "__main__":
     unittest.main()

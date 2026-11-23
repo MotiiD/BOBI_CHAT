@@ -696,6 +696,164 @@ ul.md-list ul.md-list ul.md-list { list-style: square; }
    message itself stays as readable as the rest of the answer. */
 .box-error   { border-inline-start-color: var(--error);   background: var(--tint-error); }
 
+/* ── Code: tool steps ──────────────────────────────────────── */
+
+/* Quiet by design: a turn can take a dozen of these, and they are the
+   working-out, not the answer. One line each; the output is folded away. */
+.tool-step {
+  margin: 0 0 4px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+.tool-step + :not(.tool-step) { margin-top: 12px; }
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 8px;
+  color: var(--text-dim);
+  list-style: none;
+}
+summary.tool-head { cursor: pointer; }
+summary.tool-head::-webkit-details-marker { display: none; }
+summary.tool-head:hover { background: var(--bg-raised); color: var(--text); }
+summary.tool-head:focus-visible { outline: 2px solid var(--accent); }
+/* The chevron says "there is more"; it turns when the step is open. */
+summary.tool-head::after {
+  content: "";
+  flex: 0 0 auto;
+  width: 4px;
+  height: 4px;
+  margin-inline-start: auto;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  opacity: 0.6;
+  transition: transform var(--speed);
+}
+.tool-step[open] > summary.tool-head::after { transform: rotate(45deg); }
+
+.tool-mark {
+  flex: 0 0 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--tint-success);
+  color: var(--success);
+  font-size: 10px;
+  font-weight: 700;
+}
+.tool-step.is-failed .tool-mark { background: var(--tint-error); color: var(--error); }
+.tool-name {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.tool-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.tool-output {
+  max-height: 260px;
+  margin: 4px 0 8px 32px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-code);
+  direction: ltr;
+}
+.tool-output code { font-family: var(--mono); font-size: 12px; line-height: 1.55; white-space: pre; }
+
+/* ── Code: approval cards ──────────────────────────────────── */
+
+/* A change waiting on the user: the warning hue, like a warning box, because
+   it is the one thing on screen that will not move until they act. Decided
+   cards drop to a plain border -- history, not a question. */
+.approval {
+  margin: 4px 0 14px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--warning);
+  border-radius: 10px;
+  background: var(--tint-warning);
+  overflow: hidden;
+  font-size: 13px;
+}
+.approval.is-allow, .approval.is-deny, .approval.is-stale {
+  background: transparent;
+  border-inline-start-color: var(--border);
+}
+.approval-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px 8px;
+}
+.approval-tag {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--warning);
+}
+.approval.is-allow .approval-tag { color: var(--success); }
+.approval.is-deny .approval-tag, .approval.is-stale .approval-tag { color: var(--text-faint); }
+.approval-title { font-weight: 600; overflow-wrap: anywhere; }
+
+.approval-body {
+  max-height: 360px;
+  margin: 0 14px 10px;
+  padding: 10px 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-code);
+  direction: ltr;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.approval.is-allow .approval-body,
+.approval.is-deny .approval-body,
+.approval.is-stale .approval-body { max-height: 160px; opacity: 0.8; }
+.approval-command { padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-command code { font-family: inherit; }
+
+.diff-line { display: block; padding: 0 12px; white-space: pre; min-height: 1.55em; }
+.diff-add  { background: var(--tint-success); color: var(--success); }
+.diff-del  { background: var(--tint-error); color: var(--error); }
+.diff-hunk { color: var(--info); }
+.diff-file { color: var(--text-faint); }
+
+.approval-note {
+  margin: 0 14px 10px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 14px 12px;
+}
+.approval-allow {
+  padding: 8px 16px;
+  border: 1px solid var(--success);
+  border-radius: 9px;
+  background: var(--success);
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.approval-allow:hover { opacity: 0.88; }
+.approval-allow:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.approval-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+
 /* ── Code ──────────────────────────────────────────────────── */
 
 .code-wrap {

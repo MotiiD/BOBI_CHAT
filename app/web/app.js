@@ -426,10 +426,16 @@ function autoDir(node) {
   return node;
 }
 
-function renderBlock(block) {
+function renderBlock(block, message) {
   const content = block.content !== undefined ? block.content : (block.text || "");
 
   switch (block.type) {
+    case "tool":
+      return renderToolStep(block);
+
+    case "approval":
+      return renderApproval(block, message);
+
     case "heading": {
       const level = Math.min(Math.max(block.level || 2, 1), 3);
       return autoDir(fillStyled(el("h" + level), block, content));
@@ -501,6 +507,132 @@ function renderList(block) {
     stack[stack.length - 1].append(fillStyled(li, item, item.content || ""));
   }
   return root;
+}
+
+/* ── Code: tool steps and approval cards ─────────────────── */
+
+/* One step the model took. A one-line summary, and -- when the tool said
+ * anything -- its output folded away underneath. <details> does the folding,
+ * so it opens with the keyboard and needs no script. */
+function renderToolStep(block) {
+  const ok = block.ok !== false;
+  const hasOutput = Boolean(block.output);
+  const step = el(hasOutput ? "details" : "div", "tool-step" + (ok ? "" : " is-failed"));
+  const head = el(hasOutput ? "summary" : "div", "tool-head");
+  head.append(el("span", "tool-mark", ok ? "✓" : "✕"));
+  head.append(el("span", "tool-name", block.name || "tool"));
+  head.append(autoDir(el("span", "tool-summary", block.content || "")));
+  step.append(head);
+  if (hasOutput) {
+    const pre = el("pre", "tool-output");
+    pre.append(el("code", null, block.output));
+    step.append(pre);
+  }
+  return step;
+}
+
+/* A unified diff, one line per element, coloured by what the line does.
+ * Each line is set with textContent: this is file content. */
+function renderDiff(body) {
+  const pre = el("pre", "approval-body approval-diff");
+  for (const line of String(body || "").split("\n")) {
+    let kind = "ctx";
+    if (line.startsWith("+++") || line.startsWith("---")) kind = "file";
+    else if (line.startsWith("@@")) kind = "hunk";
+    else if (line.startsWith("+")) kind = "add";
+    else if (line.startsWith("-")) kind = "del";
+    pre.append(el("span", `diff-line diff-${kind}`, line || " "));
+  }
+  return pre;
+}
+
+/* Undecided cards in the open chat: the one waiting is always the newest
+ * reply, and only while nothing is already on its way. */
+function isOpenApproval(block, message) {
+  if (block.decision || !message || message.status !== "needs_approval") return false;
+  return state.messages[state.messages.length - 1] === message;
+}
+
+function renderApproval(block, message) {
+  const open = isOpenApproval(block, message);
+  const card = el("div", "approval");
+  if (block.decision) card.classList.add(`is-${block.decision}`);
+  else if (!open) card.classList.add("is-stale");
+
+  const head = el("div", "approval-head");
+  const tag = block.decision === "allow" ? "Allowed"
+    : block.decision === "deny" ? "Denied"
+    : open ? "Needs your approval" : "Not decided";
+  head.append(el("span", "approval-tag", tag));
+  head.append(autoDir(el("span", "approval-title", block.content || "")));
+  card.append(head);
+
+  if (block.kind === "command") {
+    const pre = el("pre", "approval-body approval-command");
+    pre.append(el("code", null, block.body || ""));
+    card.append(pre);
+  } else if (block.kind === "diff") {
+    card.append(renderDiff(block.body));
+  } else if (block.body) {
+    card.append(el("div", "approval-note", block.body));
+  }
+  if (block.note) card.append(el("div", "approval-note", block.note));
+
+  if (open && window.pywebview.api.approve) {
+    const actions = el("div", "approval-actions");
+    const deny = el("button", "btn-quiet", "Deny");
+    deny.type = "button";
+    const allow = el("button", "approval-allow", block.kind === "command" ? "Allow and run" : "Allow");
+    allow.type = "button";
+    const busy = Boolean(currentPending());
+    deny.disabled = allow.disabled = busy;
+    deny.addEventListener("click", () => decide(message, block, "deny", [deny, allow]));
+    allow.addEventListener("click", () => decide(message, block, "allow", [deny, allow]));
+    actions.append(deny, allow);
+    card.append(actions);
+  } else if (!block.decision && !open) {
+    card.append(el("div", "approval-note", "A newer message replaced this request; nothing was changed."));
+  }
+  return card;
+}
+
+async function decide(message, block, decision, buttons) {
+  if (currentPending() || block.decision) return;
+  for (const button of buttons) button.disabled = true;
+
+  const sent = await window.pywebview.api.approve(message.request_id, decision);
+  if (!sent) {
+    // Nothing went out: the server is still waiting on the same card.
+    for (const button of buttons) button.disabled = false;
+    flashPlaceholder("That decision could not be sent. Try again.");
+    return;
+  }
+  // The bridge stored the decision; mirror it so the card redraws decided.
+  block.decision = decision;
+  block.resume_request_id = sent.request_id;
+  state.pending[sent.session_id] = { requestId: sent.request_id, startedAt: Date.now() };
+  if (state.currentSessionId === sent.session_id) {
+    setBusy(true);
+    state.stickToBottom = true;
+    renderMessages();
+  }
+  await refreshSessions();
+}
+
+/* True while the open chat's newest reply is a change waiting on the user. */
+function waitingForDecision() {
+  const last = state.messages[state.messages.length - 1];
+  return Boolean(
+    last && last.status === "needs_approval" &&
+    (last.blocks || []).some((b) => b.type === "approval" && !b.decision)
+  );
+}
+
+function updatePendingNote() {
+  const note = $("pending-note");
+  if (currentPending()) note.textContent = state.kind === "code" ? "working…" : "waiting for a reply…";
+  else if (waitingForDecision()) note.textContent = "a change above is waiting for your Allow or Deny";
+  else note.textContent = "";
 }
 
 function renderTable(block) {
@@ -599,6 +731,7 @@ function renderMessages() {
 
   if (!state.messages.length && !currentPending()) {
     container.append(emptyState());
+    updatePendingNote();
     return;
   }
 
@@ -606,6 +739,7 @@ function renderMessages() {
     container.append(message.role === "user" ? userTurn(message) : botTurn(message));
   }
   if (currentPending()) container.append(thinkingTurn());
+  updatePendingNote();
 
   scrollToBottom(true);
 }
@@ -806,7 +940,7 @@ function botTurn(message) {
   const list = message.blocks && message.blocks.length
     ? message.blocks
     : [{ type: "text", content: message.text || "" }];
-  for (const block of list) blocks.append(renderBlock(block));
+  for (const block of list) blocks.append(renderBlock(block, message));
   turn.append(blocks);
 
   const foot = el("div", "turn-foot");
@@ -851,6 +985,9 @@ function blockToText(block) {
       return lines.join("\n");
     }
 
+    case "approval":
+      return [block.content || "", block.body || ""].filter(Boolean).join("\n");
+
     default:
       return block.content !== undefined ? block.content : block.text || "";
   }
@@ -872,7 +1009,8 @@ function thinkingTurn() {
 
   const pips = el("span", "pips");
   pips.append(el("span", "pip"), el("span", "pip"), el("span", "pip"));
-  row.append(pips, el("span", "shimmer", "Thinking"), el("span", "elapsed", ""));
+  row.append(pips, el("span", "shimmer", state.kind === "code" ? "Working" : "Thinking"),
+             el("span", "elapsed", ""));
 
   turn.append(row);
   turn.dataset.thinking = "1";
@@ -1041,7 +1179,7 @@ function setBusy(busy) {
   send.classList.toggle("is-stop", busy);
   send.title = busy ? "Stop waiting for a reply" : "Send (Enter) · Shift+Enter for a new line";
   send.setAttribute("aria-label", busy ? "Stop" : "Send");
-  $("pending-note").textContent = busy ? "waiting for a reply…" : "";
+  updatePendingNote();
   if (!busy) promptEl.focus();
 }
 

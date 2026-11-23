@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–20 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–21 done)*
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -797,11 +797,46 @@ in Chat.
 
 Suite: **633 run, OK (30 skipped)**.
 
-### Task 21 — Tool and approval rendering (app)  *(next)*
+### Task 21 — Tool and approval rendering (app) ✅ Done
 `tool` blocks (collapsible), `approval` blocks (Allow/Deny), longer timeout
 for code turns.
 
-### Task 22 — Docs, skills, packaging
+As built (`app/web/app.js`, `style.css`; documented in the design-directives
+skill, which now lists both types):
+- `renderBlock(block, message)` takes the message, so a card knows its reply.
+- `renderToolStep` is a one-line row (✓/✕, name, summary) and a folded
+  `<details>` with the output.
+- `renderApproval` shows a diff (`renderDiff`, one coloured line per
+  element) or a command, plus the note, and **Deny** / **Allow** (**Allow and
+  run**) only while it is the newest reply and nothing is in flight.
+  Decided cards say Allowed / Denied; superseded ones say "Not decided".
+- `decide()` calls `Api.approve`, marks the card, sets the pending request
+  (thinking row reads "Working"), and unlocks when the continuation lands.
+- The note under the box says "a change above is waiting for your Allow or
+  Deny" while one is open (`updatePendingNote`).
+- Web mode never gets the buttons: `approve` is not in its method list.
+- Code timeouts were Task 20 (`code_request_timeout_seconds`, 900 s).
+
+**Checked:**
+- With a fake bridge: steps, diff card, Allow → continuation, a command card,
+  Deny, a superseded card, dark and light themes.
+- End to end in the real page against the real server and tools, with a
+  scripted model over HTTP: list and read, the edit card, Allow (file changed
+  on disk), the command card, Allow and run (exit 0), then the final answer.
+  The harness was temporary and is not in the repo.
+
+**Done:** `TestCodeBlocks` in `tests/test_blocks.py` (5) pins both block
+shapes.
+
+Also fixed along the way: a flaky
+`test_non_json_content_type_is_refused`. The 404/415 refusals answered
+without reading the request body, and on Windows the connection reset could
+overtake the reply. `_discard_body()` now reads a small body first (10/10
+clean runs).
+
+Suite: **638 run, OK (30 skipped)**.
+
+### Task 22 — Docs, skills, packaging  *(next)*
 README, skills, test count.
 
 **Out of scope for v2:** images/PDF, Code mode over the web, streaming,

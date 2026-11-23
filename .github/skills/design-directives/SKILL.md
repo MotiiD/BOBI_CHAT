@@ -108,6 +108,43 @@ message column and take the prose around it sideways with it.
 ### `divider`
 Horizontal rule. No properties beyond `type`. Renders as `<hr>`.
 
+### `tool` (Code mode)
+One step the agent took. Emitted by `blocks.tool_block()` from
+`server/agent.py`, never parsed from model text.
+
+| Property | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | (required) | The tool, e.g. `read_file` |
+| `content` | string | (required) | One-line summary: "Read src/app.py, lines 1-120" |
+| `ok` | bool | `true` | False for a failed or denied call |
+| `output` | string | `""` | What the tool returned, cut at 4000 characters |
+
+Renders as a quiet one-line row, a ✓/✕ mark, the tool name in mono, then the
+summary. With output it is a `<details class="tool-step">`, folded by default.
+A turn can take a dozen steps; they are the working-out, not the answer.
+
+### `approval` (Code mode)
+A change waiting for the user. `blocks.approval_block()`, always the last
+block of a `needs_approval` response (message-contract skill, "Resuming a Code
+turn").
+
+| Property | Type | Default | Meaning |
+|---|---|---|---|
+| `content` | string | (required) | Title: "Edit src/app.py", "Run a command in demo" |
+| `kind` | string | (required) | `diff` or `command` |
+| `body` | string | (required) | The unified diff, or the exact command line |
+| `note` | string | (none) | Extra facts: timeout, encoding or line-ending change |
+| `call_id` | string | (required) | Sent back with the decision |
+| `resume_of` | string | (required) | Sent back with the decision |
+| `decision` | string | (none) | Set by the APP once answered: `allow` / `deny` |
+
+Renders as a card in the warning hue, with the diff one coloured line per
+element (`textContent` each) or the command in mono. **Deny** and **Allow**
+(**Allow and run** for a command) appear only while it is the newest reply and
+nothing is in flight. A decided card keeps its body, drops to a plain border,
+and says Allowed / Denied. One that a newer message superseded says "Not
+decided". Allow uses the success hue, not the accent: the accent stays on Send.
+
 ---
 
 ## Server-side block generation
