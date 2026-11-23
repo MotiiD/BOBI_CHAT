@@ -9,6 +9,8 @@
 /queue/processing/*.json
 /queue/responses/*.json
 /queue/server.status.json
+# The launcher's last choice (Local agent / Web server), beside config.json.
+/app/launcher.json
 
 # Fatal-error logs written next to config.json (see main.py log_line()).
 app.log

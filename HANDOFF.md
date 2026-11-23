@@ -483,6 +483,104 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Task 14 done)*
+
+Requested by the owner. Baseline before any of it: clean tree,
+`python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
+One commit per task, each green on its own.
+
+**Decisions already made with the owner — do not re-ask:**
+- Launcher: both checkboxes may be ticked at once; the launcher auto-starts the
+  LLM server if its heartbeat is stale.
+- Tools: list/read/search run on their own; write/edit/run_command need
+  Allow/Deny in the UI. Every tool is confined to the chosen folder.
+- Attachments: text/code files only, ≤ 10 MB. No images/PDF in v1.
+- Web version: Chat mode + attachments only. No Code mode, folder or tools.
+
+**Wire changes** (message-contract; all optional, old requests stay valid):
+`agent` ("chat"|"code", a name, server falls back to chat); `workspace`
+(absolute folder, code only — an accepted exception to "names not values":
+same machine, server re-validates, web transport strips it); `attachments`
+([{name, size, text}], this turn only, never history); `resume_of` +
+`approvals` ({call_id: "allow"|"deny"}). Responses gain
+`status: "needs_approval"` and block types `tool`, `approval`, `attachment`.
+
+### Task 14 — Startup launcher ✅ Done
+
+A small window in the app's design: logo, two checkbox cards **Web server** /
+**Local agent**, an LLM-server status line, Start. Starts with the last
+choice pre-ticked. User-facing description in README, "The launcher".
+
+As built:
+- `app/launcher.py`, no pywebview import: `heartbeat_is_fresh` (stamp *or*
+  mtime within `api.HEARTBEAT_GOOD_WITHIN`), `server_command`, `LlmServer`
+  (`ensure_running` / `status` / `stop`), `load_choice` / `save_choice`, and
+  `LauncherApi` (the window's js_api: `get_state`, `start(web, local,
+  skip_server)`, `open_browser`, `stop_web`, `shutdown`) with the window
+  actions injected.
+- `LlmServer` starts the server with `CREATE_NO_WINDOW`, stdio to DEVNULL,
+  `cwd` = the server's own folder. It does not wait for the first heartbeat
+  (the server refreshes its model list first); it only watches 0.6 s for an
+  immediate crash. `stop()` acts only on a process it started, and removes
+  `server.status.json` only if the pid inside is that process's.
+- `app/main.py`: `"launcher"` is validated like `web_mode` (real boolean,
+  absent = false, so the old paths are unchanged). When true, `web_mode` is
+  not read. `run_launcher` → `_open_chat_window` (factored out of
+  `run_app_mode`) and `_start_web_in_background` (daemon thread,
+  `server.shutdown` to stop). The chat window is created **before** the
+  launcher is destroyed: pywebview exits the app when the last window
+  closes. `api.shutdown()` runs after `webview.start()` returns.
+- `app/web/launcher.html` / `launcher.js` / `launcher.css` (reuses
+  `style.css` for both themes). Shipped `app/config.json` has
+  `"launcher": true` and an `llm_server` block. `app/launcher.json` is in
+  `.gitignore`.
+- Checked by hand: the page in both themes and both views with a fake
+  bridge; a real `LlmServer` start → heartbeat in 0.5 s → stop → status file
+  removed; the real app under `py -3.14` opens the launcher with nothing
+  logged.
+
+**Done:** `tests/test_launcher.py` (40) and `TestLauncher` in
+`tests/test_modes.py` (8). Suite: **363 run, OK (19 skipped)**.
+
+### Task 15 — Composer redesign  *(next)*
+Row under the input like Claude desktop: left **Choose folder ▾** (code only),
+right model picker (+ mode picker in chat); **+** attach button. UI only.
+
+### Task 16 — Text file attachments (both halves)
+Attach with **+** or drag & drop; app validates (≤ 10 MB, UTF-8/UTF-16, no
+NUL); history keeps names only; server inlines as fenced blocks with a token
+cap and a "[truncated]" note; `remote_server` caps the request body.
+
+### Task 17 — Chat/Code toggle + folder chooser (local only)
+Slider in the topbar; each session has a fixed kind; sidebar filtered by kind;
+folder via `FileDialog.FOLDER`, recent folders remembered.
+
+### Task 18 — Tool calls in both LLM clients
+`complete_with_tools(messages, tools, model)` on `LLMClient` and
+`OpenAIClient`, returning `{text, tool_calls}`.
+
+### Task 19 — `server/tools.py`
+list_dir, read_file, search, write_file, edit_file, run_command (timeout,
+output cap, API key stripped from env); `realpath` + `commonpath`
+confinement; security-checker pass.
+
+### Task 20 — Agent loop with approvals
+`server/agent.py`; a tool needing approval saves loop state and answers
+`needs_approval`; `resume_of` continues. Only the final answer goes into
+window 2; an LLM failure mid-loop stores no assistant turn.
+
+### Task 21 — Tool and approval rendering (app)
+`tool` blocks (collapsible), `approval` blocks (Allow/Deny), longer timeout
+for code turns.
+
+### Task 22 — Docs, skills, packaging
+README, skills, test count.
+
+**Out of scope for v2:** images/PDF, Code mode over the web, streaming,
+git integration, "always allow" per tool.
+
+---
+
 ## Definition of done for the whole project
 
 - [x] Task 1 — real LLM wired.

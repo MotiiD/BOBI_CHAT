@@ -254,5 +254,76 @@ class TestWebMode(ModeTestCase):
         self.assertTrue(os.path.isdir(os.path.join(self.tmpdir, "history")))
 
 
+class TestLauncher(ModeTestCase):
+    """`"launcher": true` asks first; see app/launcher.py for the logic."""
+
+    def run_launcher(self, **overrides):
+        # auto_start off: no test may start a real LLM server.
+        overrides.setdefault("llm_server", {"auto_start": False})
+        self.write_config(launcher=True, **overrides)
+        main.main()
+        return fake_webview.windows[0]["js_api"]
+
+    def test_the_launcher_window_opens_first(self):
+        api = self.run_launcher()
+        self.assertEqual(len(fake_webview.windows), 1)
+        self.assertTrue(fake_webview.windows[0]["url"].endswith("launcher.html"))
+        self.assertIsInstance(api, main.launcher.LauncherApi)
+        self.assertTrue(fake_webview.started)
+
+    def test_the_launcher_page_ships_with_the_app(self):
+        web_dir = os.path.join(APP_DIR, "web")
+        for name in ("launcher.html", "launcher.js", "launcher.css"):
+            self.assertTrue(os.path.isfile(os.path.join(web_dir, name)), name)
+
+    def test_web_mode_is_not_read_when_the_launcher_is_on(self):
+        # Ticking the box is the only way the launcher serves the network.
+        created = []
+        real_create = main.remote_server.create
+        main.remote_server.create = lambda *a, **kw: created.append(a)
+        try:
+            self.run_launcher(web_mode=True)
+        finally:
+            main.remote_server.create = real_create
+        self.assertEqual(created, [])
+
+    def test_a_non_boolean_launcher_is_fatal(self):
+        self.write_config(launcher="true")
+        with self.assertRaises(SystemExit):
+            main.load_config()
+
+    def test_absent_means_off(self):
+        self.write_config()
+        self.assertIs(main.load_config()["launcher"], False)
+
+    def test_local_opens_the_chat_window(self):
+        api = self.run_launcher()
+        self.assertTrue(api.start(False, True)["ok"])
+        self.assertEqual(len(fake_webview.windows), 2)
+        chat = fake_webview.windows[1]
+        self.assertTrue(chat["url"].endswith(os.path.join("web", "index.html")))
+        self.assertEqual(chat["js_api"].client_id, "client-AAA")
+
+    def test_web_serves_from_a_background_thread(self):
+        api = self.run_launcher()
+        try:
+            result = api.start(True, False)
+            self.assertTrue(result["ok"], result)
+            self.assertGreater(result["web"]["port"], 0)
+            self.assertEqual(len(fake_webview.windows), 1)
+
+            import urllib.request
+
+            with urllib.request.urlopen(result["web"]["url"], timeout=5) as reply:
+                self.assertEqual(reply.status, 200)
+        finally:
+            api.shutdown()
+
+    def test_the_choice_is_saved_beside_config_json(self):
+        api = self.run_launcher()
+        api.start(False, True)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmpdir, "launcher.json")))
+
+
 if __name__ == "__main__":
     unittest.main()

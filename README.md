@@ -39,10 +39,46 @@ python app/main.py
 On first launch a `client_id` is generated and saved into `app/config.json`, so
 responses are routed to the right window and sessions stay separate per client.
 
-### Two modes
+### The launcher
 
-`web_mode` in `app/config.json` decides what `app/main.py` starts. They are
-exclusive: one process is either a window or a server, never both.
+With `"launcher": true` (the shipped default), BOBI opens a small window first
+and asks how to run this time:
+
+- **Local agent** — the chat window on this PC.
+- **Web server** — the chat UI for browsers on the network, at `web.host:web.port`.
+
+Tick one or both. The last choice is remembered in `app/launcher.json`. With
+**Web server** alone, the launcher stays open as the server's status panel
+(its address, **Open in browser**, **Stop server**); closing it stops the
+server. With both, the chat window opens and the web server keeps running
+until the chat window closes.
+
+The launcher also checks the LLM server's heartbeat and starts it if it is
+not running: `server/main.py` from source, `../server/BOBI-SERVER.exe` from a
+packaged build. A server the launcher started is stopped again when BOBI
+exits; one that was already running is left alone.
+
+```jsonc
+{
+  "launcher": true,
+  "llm_server": {
+    "auto_start": true,     // false = never start it, just show its status
+    "path": "",             // override where the server is, relative to app/
+    "show_console": false   // true = give it its own console window
+  }
+}
+```
+
+If the server cannot be started, the launcher says why and offers **Start
+without the LLM server**. The chat shows "server offline" until one appears.
+A port already in use (another copy of BOBI) is reported in the launcher
+rather than ending the program.
+
+### Two modes without the launcher
+
+With `"launcher": false` (or absent), `web_mode` in `app/config.json` decides
+what `app/main.py` starts, with no questions asked. They are exclusive: one
+process is either a window or a server, never both.
 
 | | `"web_mode": false` | `"web_mode": true` |
 |---|---|---|

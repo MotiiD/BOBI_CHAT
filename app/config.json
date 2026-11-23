@@ -1,4 +1,5 @@
 {
+  "launcher": true,
   "web_mode": true,
 
   "requests_dir": "../queue/requests",
@@ -6,6 +7,12 @@
   "history_dir": "../history",
   "client_id": "b799c3f5-d2cc-420a-99fd-812acb92e14b",
   "request_timeout_seconds": 180,
+
+  "llm_server": {
+    "auto_start": true,
+    "path": "",
+    "show_console": false
+  },
 
   "web": {
     "host": "127.0.0.1",

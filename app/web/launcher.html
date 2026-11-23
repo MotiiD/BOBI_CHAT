@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BOBI</title>
+  <!-- The chat window's own stylesheet first, for the theme variables, fonts
+       and buttons; launcher.css only lays out this one page. -->
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="launcher.css">
+</head>
+<body class="launcher">
+  <main class="launch">
+
+    <div class="brand launch-brand">
+      <img class="brand-for-dark" src="assets/bobi-logo-white.png"
+           alt="BOBI" width="532" height="190">
+      <img class="brand-for-light" src="assets/bobi-logo-black.png"
+           alt="BOBI" width="532" height="190">
+    </div>
+
+    <!-- Step 1: what to start. Both may be ticked. -->
+    <section id="choose" class="launch-panel">
+      <h1 class="launch-title">How do you want to run BOBI?</h1>
+      <p class="launch-sub">Pick one or both.</p>
+
+      <div class="launch-options">
+        <label class="launch-option" for="opt-local">
+          <input type="checkbox" id="opt-local">
+          <span class="launch-icon" aria-hidden="true">▣</span>
+          <span class="launch-text">
+            <span class="launch-name">Local agent</span>
+            <span class="launch-desc">A chat window on this computer.</span>
+          </span>
+        </label>
+
+        <label class="launch-option" for="opt-web">
+          <input type="checkbox" id="opt-web">
+          <span class="launch-icon" aria-hidden="true">◎</span>
+          <span class="launch-text">
+            <span class="launch-name">Web server</span>
+            <span class="launch-desc" id="web-desc">Chat from any browser on your network.</span>
+          </span>
+        </label>
+      </div>
+
+      <div id="launch-error" class="launch-error hidden" role="alert"></div>
+
+      <button id="launch-start" class="launch-primary" type="button" disabled>Start</button>
+    </section>
+
+    <!-- Step 2, web only: the server is up and this window is its handle. -->
+    <section id="serving" class="launch-panel hidden">
+      <h1 class="launch-title">Web server is running</h1>
+      <p class="launch-sub">Open BOBI in a browser at:</p>
+
+      <div class="launch-urls">
+        <div class="launch-url" id="url-local"></div>
+        <div class="launch-url hidden" id="url-lan"></div>
+      </div>
+
+      <div class="launch-actions">
+        <button id="open-browser" class="launch-primary" type="button">Open in browser</button>
+        <button id="stop-web" class="btn-quiet" type="button">Stop server</button>
+      </div>
+      <p class="launch-note">Closing this window stops the server.</p>
+    </section>
+
+    <footer class="launch-foot">
+      <span id="llm-dot" class="dot dot-unknown"></span>
+      <span id="llm-text">LLM server: checking…</span>
+      <button id="theme-toggle" class="icon-btn launch-theme" type="button"
+              title="Toggle theme">◐</button>
+    </footer>
+  </main>
+
+  <script src="launcher.js"></script>
+</body>
+</html>

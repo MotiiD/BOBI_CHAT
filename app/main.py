@@ -2,26 +2,34 @@ import ctypes
 import json
 import os
 import sys
+import threading
 import traceback
 import uuid
 from datetime import datetime, timezone
 
 import webview
 
+import launcher
 import profiles as profiles_module
 import remote_server
 from api import Api
 
-# How this executable runs, chosen by "web_mode" in config.json:
+# How this executable runs.
 #
+# "launcher": true -- a small window asks each time: Local agent, Web server,
+#                     or both, and starts the LLM server if it is not running.
+#                     See launcher.py. "web_mode" is not read.
+#
+# Otherwise "web_mode" decides, with no questions asked:
 #   false -- a desktop window on this PC, over the js_api bridge, one history
 #   true  -- an HTTP server on web.host:web.port, no window, profiles enabled,
 #            a console window showing the log
 #
-# The two are exclusive on purpose. Running both at once means two servers
-# fighting over one port whenever a second copy starts, and a desktop window
-# quietly serving the LAN is not something anyone should get by accident.
+# Serving the LAN is only ever the result of an explicit choice: ticking the
+# box, or writing `true`. A second copy that tries to serve the same port gets
+# a bind error, reported in the launcher rather than fought over.
 WEB_MODE_KEY = "web_mode"
+LAUNCHER_KEY = "launcher"
 
 
 def _exe_dir():
@@ -178,16 +186,14 @@ def load_config():
             '\'"web_mode": false\' (a desktop window).'
         )
 
-    web_mode = config.get(WEB_MODE_KEY, False)
-    # Only a real boolean. A string "false" is true in Python, and silently
+    # Only real booleans. A string "false" is true in Python, and silently
     # serving the network because of a pair of quotes is not a failure anyone
-    # would think to look for.
-    if not isinstance(web_mode, bool):
-        _fatal(
-            f"Error: '{WEB_MODE_KEY}' must be true or false in config.json, "
-            f"not {web_mode!r}"
-        )
-    config[WEB_MODE_KEY] = web_mode
+    # would think to look for. An absent key is false for both.
+    for key in (WEB_MODE_KEY, LAUNCHER_KEY):
+        value = config.get(key, False)
+        if not isinstance(value, bool):
+            _fatal(f"Error: '{key}' must be true or false in config.json, not {value!r}")
+        config[key] = value
 
     if not raw_config.get("client_id", "").strip():
         client_id = str(uuid.uuid4())
@@ -222,6 +228,13 @@ def run_app_mode(config, web_dir):
     folder directly, keyed by the client_id in config.json -- the behaviour it
     has always had.
     """
+    _open_chat_window(config, web_dir)
+    webview.start(debug=False)
+
+
+def _open_chat_window(config, web_dir):
+    """Create the chat window. Shown once webview.start() runs, or at once if
+    it is already running (the launcher's case)."""
     api = Api(
         config["requests_dir"],
         config["responses_dir"],
@@ -231,7 +244,7 @@ def run_app_mode(config, web_dir):
         log=log_line,
     )
 
-    webview.create_window(
+    return webview.create_window(
         "BOBI",
         url=os.path.join(web_dir, "index.html"),
         js_api=api,
@@ -244,7 +257,74 @@ def run_app_mode(config, web_dir):
         # text in it -- there is no CSS or JS involved, this is the one flag.
         text_select=True,
     )
-    webview.start(debug=False)
+
+
+def _start_web_in_background(config, web_dir):
+    """Serve web mode from a daemon thread, for the launcher.
+
+    Raises OSError if the port cannot be bound, which the launcher reports
+    instead of exiting -- the user is looking at a window, not a console.
+    """
+    server, host, port = remote_server.create(
+        config, _registry(config), web_dir, log_line
+    )
+    thread = threading.Thread(
+        target=remote_server.serve_forever,
+        args=(server, log_line),
+        name="bobi-web",
+        daemon=True,
+    )
+    thread.start()
+    # shutdown() waits for serve_forever() to return; serve_forever() closes
+    # the socket on its way out.
+    return {"host": host, "port": port, "stop": server.shutdown}
+
+
+def run_launcher(config, web_dir):
+    """Ask how to run, then run it. See launcher.py."""
+    settings = config.get("llm_server") or {}
+    server = launcher.LlmServer(
+        os.path.join(os.path.dirname(config["requests_dir"]), "server.status.json"),
+        launcher.server_command(config, _exe_dir()),
+        show_console=settings.get("show_console") is True,
+        log=log_line,
+    )
+
+    windows = {}
+
+    def close_launcher():
+        # After a beat, so the JS call that asked for this gets its answer
+        # before the window it is running in goes away. The chat window is
+        # already open by then, so the app does not exit with it.
+        window = windows.get("launcher")
+        if window is not None:
+            threading.Timer(0.3, window.destroy).start()
+
+    api = launcher.LauncherApi(
+        config,
+        server,
+        os.path.join(_exe_dir(), launcher.CHOICE_FILE),
+        start_web=lambda: _start_web_in_background(config, web_dir),
+        open_local=lambda: _open_chat_window(config, web_dir),
+        close_launcher=close_launcher,
+        log=log_line,
+    )
+
+    windows["launcher"] = webview.create_window(
+        "BOBI",
+        url=os.path.join(web_dir, "launcher.html"),
+        js_api=api,
+        width=460,
+        height=600,
+        resizable=False,
+        background_color="#111318",
+    )
+    try:
+        webview.start(debug=False)
+    finally:
+        # The last window is gone: stop the web server, and the LLM server
+        # too if this process is the one that started it.
+        api.shutdown()
 
 
 def run_web_mode(config, web_dir):
@@ -280,7 +360,9 @@ def main():
     config = load_config()
     web_dir = os.path.join(_bundle_dir(), "web")
 
-    if config[WEB_MODE_KEY]:
+    if config[LAUNCHER_KEY]:
+        run_launcher(config, web_dir)
+    elif config[WEB_MODE_KEY]:
         run_web_mode(config, web_dir)
     else:
         run_app_mode(config, web_dir)
