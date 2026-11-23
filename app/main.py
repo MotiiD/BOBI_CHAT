@@ -267,7 +267,7 @@ def _open_chat_window(config, web_dir):
         width=1040,
         height=760,
         min_size=(720, 520),
-        background_color="#111318",
+        background_color="#17191f",
         # pywebview defaults this to False. Without it the window renders
         # normally but no click-drag selection or Ctrl+C ever works on any
         # text in it -- there is no CSS or JS involved, this is the one flag.
@@ -334,7 +334,7 @@ def run_launcher(config, web_dir):
         width=460,
         height=600,
         resizable=False,
-        background_color="#111318",
+        background_color="#17191f",
     )
     try:
         webview.start(debug=False)

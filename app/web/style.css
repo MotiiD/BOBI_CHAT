@@ -46,24 +46,24 @@ body { zoom: var(--zoom); }
    white text on a white popup: invisible. */
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #111318;
-  --bg-side: #0b0d11;
-  --bg-raised: #191c23;
-  --bg-input: #1e222b;
-  --border: #262b36;
+  --bg: #17191f;
+  --bg-side: #101216;
+  --bg-raised: #21242b;
+  --bg-input: #272b35;
+  --border: #313641;
   --text: #e6e8ee;
   --text-dim: #969cad;
   --text-faint: #646b7d;
   --accent: #6ea8fe;
   --accent-ink: #0b0d11;
-  --bubble-user: #2a3140;
+  --bubble-user: #363d4d;
   --info: #6ea8fe;
   --success: #5fd39a;
   --warning: #e8b64c;
   --error: #f2777a;
   /* Code sits below the page surface in both themes -- it has to read as a
      separate material, not as more page. */
-  --bg-code: #0c0e13;
+  --bg-code: #111319;
   /* Callout tints are the accent hue at low alpha rather than a mixed hex, so
      one value works over either theme's background. */
   --tint-info: rgba(110, 168, 254, 0.10);
