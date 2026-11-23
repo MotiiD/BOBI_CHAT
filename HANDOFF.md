@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–18 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–19 done)*
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -680,12 +680,78 @@ in `test_llm_client.py` pass there) and `TestParseReply` (6). Suite: **488
 run, OK (29 skipped)** — the 10 new OpenAIClient tests are among the skips
 where `openai` is not installed.
 
-### Task 19 — `server/tools.py`  *(next)*
+### Task 19 — `server/tools.py` ✅ Done
 list_dir, read_file, search, write_file, edit_file, run_command (timeout,
 output cap, API key stripped from env); `realpath` + `commonpath`
 confinement; security-checker pass.
 
-### Task 20 — Agent loop with approvals
+As built: see the module docstring, which also states **how the agent loop
+must call it**:
+- Read-only tools: `needs_approval(name)` is false → `run()`.
+- Approval tools: `preview()` → the user clicks Allow →
+  `run_approved(ws, name, args, card)`.
+- `run()` refuses approval tools outright, and an error card is never shown
+  for approval.
+- Read-only, no approval: `list_dir` (depth ≤ 3, 400 entries), `read_file`
+  (numbered lines, offset/limit ≤ 2000, regular files ≤ 5 MB), `search`
+  (substring, or a regex run in a **child process** with a 10 s limit;
+  glob; skips `.git`, `node_modules` and similar; 50k entries / 10 s / 200
+  matches budget; skips cloud placeholders).
+- Approval: `write_file` (UTF-8, through `mkstemp` + `os.replace`),
+  `edit_file` (exactly one match, strict UTF-8, keeps BOM and CRLF),
+  `run_command` (one line, ≤ 2000 chars, no invisible characters; 1–300 s;
+  a Windows job object kills everything it started when it ends; 256 KB of
+  output kept; secrets removed from the environment; programs in the
+  workspace never shadow real ones).
+- `preview()` is a real unified diff with invisible characters shown, never
+  cut (too big → refused), with notes for encoding / line-ending changes, a
+  `fingerprint` of the file (size + sha256), and a `call` digest of the exact
+  arguments.
+- **Security review** (security-checker) found 3 high / 5 medium / 4 low
+  issues, all fixed and pinned by tests:
+  - UNC paths spelled `\/host/share` reached the network with no approval.
+    Network spellings are now refused before any file-system call, and links
+    are read with `readlink` instead of being followed.
+  - Regex backtracking could hang the server; regex search now runs in a
+    child process with a time limit.
+  - `start /b` could hang `run_command` forever; a job object now ends
+    everything the command started, and the waits are bounded.
+
+  Also fixed: junctions pointing outside the workspace, found by probing
+  before the review.
+
+  A **second review round** (re-check of those fixes) found:
+  - A chain of links (A → B → `\\host\share`) still reached the network.
+    Links are now resolved one at a time by `_follow()`, with an allow-list
+    of local targets.
+  - `run_approved()` must be given the exact approved card (digest of the
+    call plus the file's fingerprint).
+  - Smaller fixes: kept file permissions; commands created suspended so they
+    join the kill-on-close job before they can start anything; CRLF kept for
+    every edit; a wider set of invisible characters; fingerprints never
+    opening FIFOs.
+
+  A **third round** found one more link route: a link target containing
+  `..` after a missing folder. `_follow()` now keeps walking past missing
+  components. It also fixed: read-only files (refused before a temp file is
+  made), the umask read once at import, and the Unicode default-ignorable
+  characters.
+
+  **Accepted, not fixed:**
+  - A race where links are swapped between the check and the use. It needs
+    another process writing at the same moment.
+  - Link targets on a mapped network drive letter (`Z:\`). They reach only
+    the user's own mapped server.
+  - Hardlinks. They cannot be seen from a path, and creating one needs an
+    approved command.
+- `server/main.py` calls `multiprocessing.freeze_support()` for the frozen
+  build (the regex child is the same exe started again). **Check this when
+  packaging (Task 22).**
+
+**Done:** `tests/test_tools.py` (107, every review proof of concept a
+regression test). Suite: **595 run, OK (30 skipped)**.
+
+### Task 20 — Agent loop with approvals  *(next)*
 `server/agent.py`; a tool needing approval saves loop state and answers
 `needs_approval`; `resume_of` continues. Only the final answer goes into
 window 2; an LLM failure mid-loop stores no assistant turn.

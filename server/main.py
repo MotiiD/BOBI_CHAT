@@ -583,6 +583,13 @@ def main():
 
 
 if __name__ == "__main__":
+    # A regex search (server/tools.py) runs in a child process started with
+    # multiprocessing's "spawn". Frozen into BOBI-SERVER.exe, that child is
+    # the same executable started again; this line is what makes it run the
+    # search instead of a second server.
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     try:
         main()
     except Exception:
