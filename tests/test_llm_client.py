@@ -16,7 +16,14 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 
-from llm_client import LLMClient, LLMError, OpenAIClient, make_client
+from llm_client import (
+    LLMClient,
+    LLMError,
+    OpenAIClient,
+    make_client,
+    parse_reply,
+    tool_result_message,
+)
 
 try:
     import openai as _openai_probe  # noqa: F401
@@ -682,6 +689,172 @@ class TestMakeClientOpenAIWiring(unittest.TestCase):
         client = make_client(config)
         self.assertIsInstance(client, OpenAIClient)
         self.assertEqual(client.model, "m")
+
+
+# -- Tool calls (HANDOFF Task 18) --
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file in the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    }
+]
+
+
+def tool_call(call_id="call_1", name="read_file", arguments='{"path": "a.py"}', **extra):
+    call = {"id": call_id, "type": "function",
+            "function": {"name": name, "arguments": arguments}}
+    call.update(extra)
+    return call
+
+
+def tool_body(calls, content=None):
+    return json.dumps({
+        "choices": [{
+            "message": {"role": "assistant", "content": content, "tool_calls": calls},
+            "finish_reason": "tool_calls",
+        }]
+    })
+
+
+class ToolCallTests:
+    """Run against both clients: server/main.py must not care which it holds."""
+
+    def test_the_tools_reach_the_wire(self):
+        client = self.make([(200, ok_body(), {})])
+        client.complete_with_tools(MESSAGES, TOOLS)
+        body = self.server.received[0]["body"]
+        self.assertEqual(body["tools"], TOOLS)
+        self.assertEqual(body["tool_choice"], "auto")
+        self.assertEqual(body["messages"], MESSAGES)
+
+    def test_a_plain_chat_turn_offers_no_tools(self):
+        client = self.make([(200, ok_body(), {})])
+        client.complete(MESSAGES)
+        body = self.server.received[0]["body"]
+        self.assertNotIn("tools", body)
+        self.assertNotIn("tool_choice", body)
+
+    def test_a_tool_call_is_read(self):
+        client = self.make([(200, tool_body([tool_call()]), {})])
+        reply = client.complete_with_tools(MESSAGES, TOOLS)
+        self.assertEqual(reply["text"], "")
+        self.assertEqual(len(reply["tool_calls"]), 1)
+        call = reply["tool_calls"][0]
+        self.assertEqual((call["id"], call["name"]), ("call_1", "read_file"))
+        self.assertEqual(call["arguments"], {"path": "a.py"})
+
+    def test_several_calls_and_some_text(self):
+        calls = [tool_call("c1", arguments='{"path": "a.py"}'),
+                 tool_call("c2", arguments='{"path": "b.py"}')]
+        client = self.make([(200, tool_body(calls, content="Reading both."), {})])
+        reply = client.complete_with_tools(MESSAGES, TOOLS)
+        self.assertEqual(reply["text"], "Reading both.")
+        self.assertEqual([c["id"] for c in reply["tool_calls"]], ["c1", "c2"])
+
+    def test_an_answer_without_calls_is_just_text(self):
+        client = self.make([(200, ok_body("All done."), {})])
+        reply = client.complete_with_tools(MESSAGES, TOOLS)
+        self.assertEqual((reply["text"], reply["tool_calls"]), ("All done.", []))
+        self.assertNotIn("tool_calls", reply["assistant_message"])
+
+    def test_bad_json_arguments_do_not_fail_the_call(self):
+        # The model wrote broken JSON; the agent tells it so in the result.
+        client = self.make([(200, tool_body([tool_call(arguments='{"path": ')]), {})])
+        call = client.complete_with_tools(MESSAGES, TOOLS)["tool_calls"][0]
+        self.assertIsNone(call["arguments"])
+        self.assertEqual(call["raw_arguments"], '{"path": ')
+
+    def test_empty_arguments_are_an_empty_object(self):
+        client = self.make([(200, tool_body([tool_call(arguments="")]), {})])
+        self.assertEqual(client.complete_with_tools(MESSAGES, TOOLS)["tool_calls"][0]["arguments"], {})
+
+    def test_neither_text_nor_calls_is_an_error(self):
+        client = self.make([(200, tool_body([], content="  "), {})])
+        with self.assertRaises(LLMError) as caught:
+            client.complete_with_tools(MESSAGES, TOOLS)
+        self.assertEqual(caught.exception.kind, "bad_response")
+
+    def test_the_same_retry_policy_applies(self):
+        client = self.make([(503, "busy", {}), (200, tool_body([tool_call()]), {})])
+        reply = client.complete_with_tools(MESSAGES, TOOLS)
+        self.assertEqual(len(reply["tool_calls"]), 1)
+        self.assertEqual(len(self.slept), 1)
+
+    def test_a_round_trip_sends_the_call_and_its_result_back(self):
+        # Gemini attaches a thought signature to each call and rejects the
+        # next request if it does not come back exactly as sent.
+        signed = tool_call(extra_content={"google": {"thought_signature": "c2ln"}})
+        client = self.make([(200, tool_body([signed]), {}), (200, ok_body("It defines x."), {})])
+
+        reply = client.complete_with_tools(MESSAGES, TOOLS)
+        follow_up = MESSAGES + [reply["assistant_message"]] + [
+            client.tool_result_message(call, "x = 1") for call in reply["tool_calls"]
+        ]
+        final = client.complete_with_tools(follow_up, TOOLS)
+
+        self.assertEqual(final["text"], "It defines x.")
+        sent = self.server.received[1]["body"]["messages"]
+        self.assertEqual(sent[-2]["role"], "assistant")
+        self.assertEqual(
+            sent[-2]["tool_calls"][0]["extra_content"], {"google": {"thought_signature": "c2ln"}}
+        )
+        self.assertEqual(sent[-1], {"role": "tool", "tool_call_id": "call_1", "content": "x = 1"})
+
+
+class TestToolCalls(ToolCallTests, ClientTestCase):
+    def test_arguments_sent_as_an_object_are_accepted(self):
+        # Some OpenAI-compatible servers send the object, not a JSON string.
+        client = self.make([(200, tool_body([tool_call(arguments={"path": "a.py"})]), {})])
+        call = client.complete_with_tools(MESSAGES, TOOLS)["tool_calls"][0]
+        self.assertEqual(call["arguments"], {"path": "a.py"})
+
+
+class TestOpenAIClientToolCalls(ToolCallTests, OpenAIClientTestCase):
+    pass
+
+
+class TestParseReply(unittest.TestCase):
+    def test_a_missing_id_is_filled_in_on_both_sides(self):
+        call = tool_call()
+        del call["id"]
+        reply = parse_reply({"role": "assistant", "content": None, "tool_calls": [call]})
+        self.assertEqual(reply["tool_calls"][0]["id"], "call_0")
+        self.assertEqual(reply["assistant_message"]["tool_calls"][0]["id"], "call_0")
+
+    def test_content_given_as_parts(self):
+        reply = parse_reply({"role": "assistant",
+                             "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]})
+        self.assertEqual(reply["text"], "ab")
+
+    def test_a_call_with_no_name_is_kept_for_the_agent_to_answer(self):
+        reply = parse_reply({"role": "assistant", "tool_calls": [{"id": "x", "function": {}}]})
+        self.assertEqual(reply["tool_calls"][0]["name"], "")
+
+    def test_garbage_is_a_bad_response(self):
+        for message in (None, "text", {"tool_calls": "nope"}, {"tool_calls": ["nope"]}, {}):
+            with self.assertRaises(LLMError, msg=repr(message)) as caught:
+                parse_reply(message)
+            self.assertEqual(caught.exception.kind, "bad_response")
+
+    def test_only_known_fields_go_back_at_the_top_level(self):
+        reply = parse_reply({"role": "assistant", "content": "hi", "refusal": None,
+                             "annotations": [], "audio": None})
+        self.assertEqual(reply["assistant_message"], {"role": "assistant", "content": "hi"})
+
+    def test_the_tool_result_shape(self):
+        self.assertEqual(
+            tool_result_message({"id": "c9"}, 42),
+            {"role": "tool", "tool_call_id": "c9", "content": "42"},
+        )
 
 
 if __name__ == "__main__":

@@ -22,6 +22,10 @@ So the job is not "write an LLM client". The job is:
 > Read the local API description. Change **two methods** so they match it.
 > Add tests that pin the real shape. Do not touch anything else.
 
+(Two for Chat. Code mode's tool calls add `extract_reply()` and
+`tool_result_message()`; for an OpenAI-shaped API, which is the default, none
+of the four needs editing. See "Tool calls (Code mode)" at the end.)
+
 Anything beyond that is a change to working, tested code and needs a reason.
 
 This whole checklist is about `LLMClient`, the default. There is a second
@@ -36,7 +40,9 @@ OpenAI-shaped, flipping one config flag may be all this task needs.
 
 `llm.use_openai_api` in `server/config.json` chooses which of two classes
 `make_client()` builds. Both implement the same interface (`.complete(messages,
-model=None)`, `.endpoint`, `.model`) and the same retry/backoff/error-kind
+model=None)`, `.complete_with_tools(messages, tools, model=None)`,
+`.tool_result_message(call, content)`, `.endpoint`, `.model`) and the same
+retry/backoff/error-kind
 contract, so nothing outside `llm_client.py` needs to know or care which one
 it is holding.
 
@@ -266,6 +272,8 @@ and far from its cause.
 | Rule | Why |
 |---|---|
 | `complete()` returns a non-empty string or raises | An empty reply is stored as an assistant turn and re-sent forever |
+| `complete_with_tools()` returns text, tool calls, or both -- never neither | Same reason; `parse_reply()` raises `bad_response` |
+| A tool call goes back in the next request exactly as the provider sent it | Providers attach their own fields (Gemini's thought signatures) and reject a request that drops them |
 | Never retry a read timeout | It doubles the user's wait for the same likely outcome; the model being slow is not a transient fault |
 | Never retry 4xx except 429 | The request is wrong; sending it again three times just makes it wrong three more times |
 | `user_message()` text only, in the chat window | `detail` can contain the endpoint, response bodies, and internal hostnames |
@@ -407,5 +415,44 @@ representation in it. `stream: false` is deliberate. Adding streaming means
 changing the message contract, the queue, and the front end, and is a separate
 piece of work.
 
-**Tool calls / function calling.** Same reason: the response contract has no
-place to put a tool call, and nothing in the app would execute one.
+---
+
+## Tool calls (Code mode)
+
+Both clients have a second entry point beside `complete()`:
+
+```python
+reply = client.complete_with_tools(messages, tools, model=None)
+# {"text": "...",                       may be "" when the model only calls tools
+#  "tool_calls": [{"id", "name",
+#                  "arguments": dict | None,   None = the model wrote bad JSON
+#                  "raw_arguments": str}],
+#  "assistant_message": {...}}           append to messages as-is
+for call in reply["tool_calls"]:
+    messages.append(client.tool_result_message(call, result_text))
+```
+
+- `tools` is a list of OpenAI function definitions, `[{"type": "function",
+  "function": {"name", "description", "parameters"}}]`. They go out with
+  `"tool_choice": "auto"`. `complete()` never sends `tools`, so Chat turns
+  are byte-for-byte what they were.
+- **Same retry policy, same error kinds.** `LLMClient._send()` and
+  `OpenAIClient._create()` are the one retry loop each client has; both
+  entry points go through it.
+- `parse_reply()` (module level, shared) reads either client's reply. A reply
+  with neither text nor tool calls is `bad_response`, the tool-call
+  equivalent of "never return an empty string".
+- **`assistant_message` echoes the provider's tool calls unchanged.** Gemini
+  attaches a thought signature to each call and rejects the next request if
+  it does not come back exactly as sent; other providers add their own
+  fields. Only `role`, `content` and `tool_calls` are kept at the top level,
+  and a missing call id is filled in (`call_<n>`) so the result can name it.
+- Bad JSON arguments are **not** an exception. `arguments` is `None`, and the
+  agent loop answers the call with an error so the model can try again.
+- For a non-OpenAI API, `extract_reply()` and `tool_result_message()` are
+  ADAPTER methods on `LLMClient`, next to `build_payload()`/`extract_text()`.
+  `OpenAIClient` has no adapter, as before.
+
+The intermediate messages (assistant tool calls, tool results) live only for
+the length of one agent turn. They never go into `ContextStore` — see HANDOFF
+Task 20.

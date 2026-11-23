@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–17 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–18 done)*
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -652,11 +652,35 @@ As built:
 `test_f_a_code_turn_is_answered` in `test_end_to_end.py`. Suite: **461 run,
 OK (19 skipped)**.
 
-### Task 18 — Tool calls in both LLM clients  *(next)*
+### Task 18 — Tool calls in both LLM clients ✅ Done
 `complete_with_tools(messages, tools, model)` on `LLMClient` and
 `OpenAIClient`, returning `{text, tool_calls}`.
 
-### Task 19 — `server/tools.py`
+As built (`server/llm_client.py`; full contract in the llm-api skill, "Tool
+calls (Code mode)"):
+- Both clients: `complete_with_tools()` returns `parse_reply()`'s
+  `{text, tool_calls: [{id, name, arguments | None, raw_arguments}],
+  assistant_message}`, and `tool_result_message(call, content)` builds the
+  `role: "tool"` answer.
+- One retry loop per client, shared by both entry points: `LLMClient._send()`,
+  `OpenAIClient._create()`. `complete()` is unchanged on the wire (no
+  `tools` key).
+- `build_payload(messages, model, tools)` adds `tools` + `tool_choice:
+  "auto"`; `extract_reply()` / `tool_result_message()` are new ADAPTER
+  methods on `LLMClient`.
+- `assistant_message` keeps each tool call exactly as the provider sent it
+  (Gemini's `extra_content.google.thought_signature` survives the round
+  trip, through the SDK too) and only role/content/tool_calls at the top.
+- Not checked against the live provider: no API key in the build machine's
+  environment. **Worth one manual call with a real key before Task 20.**
+
+**Done:** `ToolCallTests` (10) run against both clients (`TestToolCalls`,
+`TestOpenAIClientToolCalls` — run with `py -3.14`, which has `openai`; all 86
+in `test_llm_client.py` pass there) and `TestParseReply` (6). Suite: **488
+run, OK (29 skipped)** — the 10 new OpenAIClient tests are among the skips
+where `openai` is not installed.
+
+### Task 19 — `server/tools.py`  *(next)*
 list_dir, read_file, search, write_file, edit_file, run_command (timeout,
 output cap, API key stripped from env); `realpath` + `commonpath`
 confinement; security-checker pass.

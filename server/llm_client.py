@@ -10,14 +10,21 @@ Two clients live here, chosen by `llm.use_openai_api` in server/config.json:
 
 LLMClient's transport, retry and error handling are complete and tested. What
 is NOT complete -- because it depends on your local API description -- is the
-request/response SHAPE. That is isolated in exactly two methods, marked ADAPTER:
+request/response SHAPE. That is isolated in the methods marked ADAPTER:
 
-    build_payload(messages)   what we POST
-    extract_text(payload)     how we read the reply out
+    build_payload(messages, model, tools)   what we POST
+    extract_text(payload)                   how we read a chat reply out
+    extract_reply(payload)                  ... and a reply that may call tools
+    tool_result_message(call, content)      how a tool's result goes back
 
 Everything else should not need to change. Defaults follow the OpenAI-style
 /v1/chat/completions shape, which most internal deployments (vLLM, Ollama,
-LM Studio, TGI, Azure OpenAI) already speak.
+LM Studio, TGI, Azure OpenAI, Gemini's OpenAI endpoint) already speak.
+
+Two entry points, the same retry policy behind both:
+
+    complete(messages, model)                  -> reply text (Chat turns)
+    complete_with_tools(messages, tools, model) -> parse_reply() dict (Code turns)
 
 Standard library only -- no `requests`. `http.client` rather than `urllib`
 because urllib applies ONE timeout to both connecting and reading, and those
@@ -124,16 +131,22 @@ class LLMClient:
         ).strip() or _models_url_from_endpoint(self.endpoint)
         self._models_target = _split_url(self.models_endpoint)
 
-    # -- ADAPTER: the only two methods that depend on your API --
+    # -- ADAPTER: the methods that depend on your API --
 
-    def build_payload(self, messages, model=None):
+    def build_payload(self, messages, model=None, tools=None):
         """Build the request body.
 
         `messages` is exactly what ContextStore.to_llm_messages() returns:
         [{"role": "system"|"user"|"assistant", "content": "..."}, ...]
+        -- plus, during a Code turn, the assistant's tool calls and the
+        "tool" results that answer them (see complete_with_tools()).
 
         `model` overrides the configured default for this one call, so the
         user can switch models per turn without a second client.
+
+        `tools` is a list of OpenAI-style function definitions:
+        [{"type": "function", "function": {"name", "description", "parameters"}}].
+        None for an ordinary chat turn, which then goes out exactly as before.
 
         EDIT THIS to match your local API description. Common variations:
           - the field is `prompt` (a single string) instead of `messages`
@@ -148,6 +161,9 @@ class LLMClient:
             "max_tokens": self.max_tokens,
             "stream": False,
         }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
         return {k: v for k, v in payload.items() if v not in ("", None)}
 
     def extract_text(self, payload):
@@ -168,6 +184,25 @@ class LLMClient:
         if not isinstance(text, str) or not text.strip():
             raise LLMError("bad_response", f"empty reply: {_shape(payload)}")
         return text
+
+    def extract_reply(self, payload):
+        """Read a reply that may ask for tools. See parse_reply() for the shape.
+
+        EDIT THIS alongside extract_text() if your API puts the message
+        somewhere other than choices[0].message.
+        """
+        try:
+            message = payload["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            raise LLMError("bad_response", f"unexpected shape: {_shape(payload)}")
+        return parse_reply(message)
+
+    def tool_result_message(self, call, content):
+        """The message that answers one tool call, for the next request.
+
+        EDIT THIS if your API wants tool results in another shape.
+        """
+        return tool_result_message(call, content)
 
     def build_headers(self):
         """Auth and content headers. EDIT if your API uses a different scheme
@@ -248,9 +283,21 @@ class LLMClient:
         Raises LLMError on any failure. Never returns an empty string -- an
         empty assistant turn would poison the context for every later turn.
         """
-        body = json.dumps(
-            self.build_payload(messages, model), ensure_ascii=False
-        ).encode("utf-8")
+        return self.extract_text(self._send(self.build_payload(messages, model)))
+
+    def complete_with_tools(self, messages, tools, model=None):
+        """Send one context window, offering the model `tools`.
+
+        Returns parse_reply()'s dict: the reply text, the tool calls the model
+        made, and the assistant message to append to `messages` before the
+        tool results. Raises LLMError on any failure, including a reply with
+        neither text nor tool calls.
+        """
+        return self.extract_reply(self._send(self.build_payload(messages, model, tools)))
+
+    def _send(self, payload):
+        """POST a payload with this project's retry policy; the decoded body."""
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = self.build_headers()
 
         for attempt in range(self.max_retries + 1):
@@ -266,7 +313,7 @@ class LLMClient:
                 continue
 
             if status == 200:
-                return self.extract_text(self._decode(raw))
+                return self._decode(raw)
 
             error = self._classify(status, raw)
             if status not in RETRYABLE_STATUS or last_chance:
@@ -543,7 +590,31 @@ class OpenAIClient:
         the same contract as LLMClient.complete(), which this mirrors exactly
         so server/main.py does not need to know which client it is holding.
         """
+        return _extract_openai_text(self._create(messages, model))
+
+    def complete_with_tools(self, messages, tools, model=None):
+        """Same contract as LLMClient.complete_with_tools(), through the SDK."""
+        response = self._create(messages, model, tools)
+        try:
+            message = response.choices[0].message
+        except (AttributeError, IndexError, TypeError):
+            raise LLMError(
+                "bad_response", f"unexpected shape from the openai SDK: {type(response).__name__}"
+            )
+        # A plain dict, so parse_reply() reads both clients' replies the same
+        # way -- and the SDK keeps fields it does not know about (a provider's
+        # own extras on a tool call) when dumping, which is what lets them go
+        # back unchanged on the next request.
+        dump = getattr(message, "model_dump", None)
+        return parse_reply(dump(exclude_none=True) if callable(dump) else message)
+
+    def tool_result_message(self, call, content):
+        return tool_result_message(call, content)
+
+    def _create(self, messages, model=None, tools=None):
+        """One chat.completions.create() with this project's retry policy."""
         timeout = self._httpx.Timeout(self.read_timeout, connect=self.connect_timeout)
+        extra = {"tools": tools, "tool_choice": "auto"} if tools else {}
 
         for attempt in range(self.max_retries + 1):
             last_chance = attempt == self.max_retries
@@ -555,6 +626,7 @@ class OpenAIClient:
                     max_tokens=self.max_tokens,
                     timeout=timeout,
                     extra_headers=self.extra_headers or None,
+                    **extra,
                 )
             except self._openai.APIStatusError as exc:
                 detail = self._redact(str(exc)[:300])
@@ -588,7 +660,7 @@ class OpenAIClient:
                 # with none.
                 raise LLMError("bad_response", self._redact(str(exc)[:300]))
 
-            return _extract_openai_text(response)
+            return response
 
         raise LLMError("server", "retries exhausted")  # unreachable
 
@@ -630,6 +702,100 @@ def _shape(payload):
     if isinstance(payload, dict):
         return "keys=" + ",".join(sorted(payload)[:8])
     return type(payload).__name__
+
+
+def _content_text(content):
+    """Reply text from a message's `content`: a string, None, or (some
+    providers) a list of {"type": "text", "text": ...} parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def _parse_arguments(raw):
+    """A tool call's arguments as a dict, or None if they are not a JSON object.
+
+    OpenAI sends them as a JSON string; some compatible servers send the
+    object itself. None is not an error here -- the model wrote bad JSON, and
+    the agent loop tells it so in the tool result rather than failing the turn.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def parse_reply(message):
+    """One assistant message, as the agent loop needs it. Shared by both clients.
+
+    Returns:
+        {
+          "text": "...",                 # may be "" when the model only calls tools
+          "tool_calls": [{"id", "name", "arguments": dict | None,
+                          "raw_arguments": str}],
+          "assistant_message": {...},    # append to `messages` as-is, then one
+                                         # tool_result_message() per call
+        }
+
+    The tool calls in `assistant_message` are the provider's own, unchanged:
+    some attach fields of their own to a call (Gemini's thought signatures,
+    for one) and reject the next request if those do not come back. Only a
+    missing id is filled in, so the result can name the call it answers.
+
+    Raises LLMError("bad_response") for a message with neither text nor tool
+    calls -- returning that would store an empty assistant turn.
+    """
+    if not isinstance(message, dict):
+        raise LLMError("bad_response", f"message is a {type(message).__name__}")
+
+    text = _content_text(message.get("content"))
+    raw_calls = message.get("tool_calls") or []
+    if not isinstance(raw_calls, list):
+        raise LLMError("bad_response", "tool_calls is not a list")
+
+    calls, echoed = [], []
+    for index, raw in enumerate(raw_calls):
+        if not isinstance(raw, dict):
+            raise LLMError("bad_response", f"tool call {index} is a {type(raw).__name__}")
+        raw = dict(raw)
+        if not isinstance(raw.get("id"), str) or not raw["id"]:
+            raw["id"] = f"call_{index}"
+        function = raw.get("function") if isinstance(raw.get("function"), dict) else {}
+        arguments = function.get("arguments")
+        calls.append({
+            "id": raw["id"],
+            "name": function.get("name") if isinstance(function.get("name"), str) else "",
+            "arguments": _parse_arguments(arguments),
+            "raw_arguments": arguments if isinstance(arguments, str)
+            else json.dumps(arguments, ensure_ascii=False),
+        })
+        echoed.append(raw)
+
+    if not calls and not text.strip():
+        raise LLMError("bad_response", "empty reply: no text and no tool calls")
+
+    assistant = {"role": "assistant", "content": text or None}
+    if echoed:
+        assistant["tool_calls"] = echoed
+    return {"text": text, "tool_calls": calls, "assistant_message": assistant}
+
+
+def tool_result_message(call, content):
+    """The OpenAI-shaped message answering one tool call."""
+    return {"role": "tool", "tool_call_id": call["id"], "content": str(content)}
 
 
 def make_client(config, environ=None):
