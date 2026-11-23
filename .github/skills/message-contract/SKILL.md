@@ -35,12 +35,29 @@ Written by the app into `queue/requests/{request_id}.json`.
   "model":      "string",        // optional; "" means the server's default
   "mode":       "string",        // optional; a mode NAME, never a prompt
   "edit_of":    "string",        // optional; a request_id this turn replaces
+  "attachments": [               // optional; this turn's files, [] when none
+    {"name": "notes.py", "size": 1234, "text": "file contents"}
+  ],
   "created_at": "ISO-8601 UTC"   // "2024-01-01T00:00:00Z"
 }
 ```
 
 There is no `history` field and there must never be one. See
 [Session model](#session-model).
+
+`attachments` is **this turn's content**, like `prompt` — the files the user
+is sending now, never anything from earlier in the chat. Text and code files
+only: the app refuses anything that is not UTF-8 / UTF-16 text or is over
+10 MB (`Api.stage_attachment`), and sends at most 10 files and 20 MB per turn. The server
+wraps each one as `<file name="...">` after the prompt in the turn's user
+message (`server/attachments.py`), cut to share half of what is left of the
+budget after the reply is reserved; a cut file gets a `truncated="..."`
+attribute for the model and an info box under the answer for the user. A
+missing field, a non-list, or malformed entries are ignored, never an error.
+
+The app's transcript keeps only `{name, size}` per file. The text is kept
+beside it in `history/<...>/attachments/<request_id>.json` so Retry and Edit
+can send the same files again, and is deleted with the turn or the chat.
 
 `edit_of` is the one field that reaches backwards. It names an **earlier
 request_id in the same session** whose turn this one replaces, and the server

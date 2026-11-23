@@ -36,6 +36,7 @@ if (REMOTE) {
     "get_sessions", "new_session", "load_session", "rename_session",
     "delete_session", "get_status", "send_prompt", "edit_prompt", "retry",
     "cancel", "poll_response", "list_profiles", "create_profile",
+    "stage_attachment", "unstage_attachment",
   ];
 
   const callRemote = (method) => async (...args) => {
@@ -104,6 +105,9 @@ const state = {
   stickToBottom: true,
   model: "",           // both mirror the server's advertised lists; see
   mode: "",            // syncPickers()
+  // Files waiting to go with the next message, in the order they were added:
+  // { key, id, name, size, status: "loading" | "ready" | "error", error }.
+  attachments: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -609,6 +613,11 @@ function userTurn(message) {
   }
 
   const turn = el("div", "turn turn-user");
+  if (message.attachments && message.attachments.length) {
+    const files = el("div", "turn-files");
+    for (const file of message.attachments) files.append(fileChip(file));
+    turn.append(files);
+  }
   const bubble = autoDir(el("div", "bubble", message.text || ""));
   bubble.title = clockTime(message.timestamp);
   turn.append(bubble);
@@ -1011,7 +1020,15 @@ $("composer").addEventListener("submit", async (event) => {
   }
 
   const text = promptEl.value.trim();
-  if (!text) return;
+  if (state.attachments.some((a) => a.status === "loading")) {
+    flashPlaceholder("Wait a moment — files are still being read…");
+    return;
+  }
+  const ready = state.attachments.filter((a) => a.status === "ready");
+  if (!text) {
+    if (ready.length) flashPlaceholder("Add a message to go with the files…");
+    return;
+  }
 
   // An editor left open belongs to a conversation that is about to grow past
   // it. Close it rather than leaving a rewrite pointing at a turn that is no
@@ -1024,12 +1041,21 @@ $("composer").addEventListener("submit", async (event) => {
   setBusy(true);
 
   const asked = state.currentSessionId;
-  const sent = await window.pywebview.api.send_prompt(text, state.model, state.mode);
+  const sent = await window.pywebview.api.send_prompt(
+    text, state.model, state.mode, "", ready.map((a) => a.id)
+  );
   if (!sent) {
+    // Nothing went out: give the words back rather than losing them.
+    promptEl.value = text;
+    autoGrow();
     if (state.currentSessionId === asked) setBusy(false);
     return;
   }
 
+  // Gone with the message. A refusal still on screen goes too: it was about
+  // a file this message was never going to carry.
+  state.attachments = [];
+  renderAttachments();
   state.pending[sent.session_id] = { requestId: sent.request_id, startedAt: Date.now() };
 
   // Another chat was opened while the bridge was answering. The question is
@@ -1041,6 +1067,7 @@ $("composer").addEventListener("submit", async (event) => {
 
   state.currentSessionId = sent.session_id;
   state.messages.push({ role: "user", text, request_id: sent.request_id,
+                        attachments: sent.attachments || [],
                         timestamp: new Date().toISOString() });
   $("chat-title").textContent = sent.title;
   state.stickToBottom = true;
@@ -1099,6 +1126,190 @@ async function retryTurn(requestId) {
   state.stickToBottom = true;
   renderMessages();
   await refreshSessions();
+}
+
+/* ── Attachments ─────────────────────────────────────────── */
+
+/* Text and code files go with the next message. The page reads each file and
+ * hands its bytes to Python as base64; Python decides whether it is text and
+ * keeps it until Send (Api.stage_attachment). Only names and sizes ever come
+ * back -- the transcript never carries file contents. */
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;   // api.MAX_ATTACHMENT_BYTES
+const MAX_ATTACHMENTS = 10;                       // api.MAX_ATTACHMENTS
+let attachKey = 0;
+
+function formatSize(size) {
+  if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  if (size >= 1024) return `${Math.round(size / 1024)} KB`;
+  return `${size} bytes`;
+}
+
+function badgeFor(name) {
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot + 1) : "";
+  return ext && ext.length <= 4 ? ext : "file";
+}
+
+/* One file as a card. `onRemove` adds the ✕; without it, it is the
+ * read-only copy shown above a sent message. */
+function fileChip(file, onRemove) {
+  const chip = el("div", "attach-chip");
+  if (file.status === "loading") chip.classList.add("is-loading");
+  if (file.status === "error") chip.classList.add("is-error");
+
+  chip.append(el("span", "attach-badge", file.status === "error" ? "!" : badgeFor(file.name)));
+  const text = el("span", "attach-text");
+  text.append(autoDir(el("span", "attach-name", file.name)));
+  const meta = file.status === "error"
+    ? file.error
+    : file.status === "loading" ? "reading…" : formatSize(file.size || 0);
+  text.append(el("span", "attach-meta", meta));
+  chip.append(text);
+  chip.title = file.status === "error" ? file.error : file.name;
+
+  if (onRemove) {
+    const remove = el("button", "attach-remove", "✕");
+    remove.type = "button";
+    remove.title = file.status === "error" ? "Dismiss" : "Remove";
+    remove.setAttribute("aria-label", `Remove ${file.name}`);
+    remove.addEventListener("click", onRemove);
+    chip.append(remove);
+  }
+  return chip;
+}
+
+function renderAttachments() {
+  const list = $("attach-list");
+  list.replaceChildren();
+  for (const file of state.attachments) {
+    list.append(fileChip(file, () => removeAttachment(file.key)));
+  }
+  list.classList.toggle("hidden", !state.attachments.length);
+}
+
+function removeAttachment(key) {
+  const file = state.attachments.find((a) => a.key === key);
+  if (!file) return;
+  state.attachments = state.attachments.filter((a) => a.key !== key);
+  if (file.id) window.pywebview.api.unstage_attachment(file.id);
+  renderAttachments();
+  promptEl.focus();
+}
+
+function readAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function attachOne(file) {
+  const entry = { key: ++attachKey, id: null, name: file.name, size: file.size, status: "loading" };
+  const waiting = state.attachments.filter((a) => a.status !== "error").length;
+
+  // Refused here when the answer is already known, so a 50 MB video is never
+  // read into memory just to be turned away.
+  if (waiting >= MAX_ATTACHMENTS) {
+    Object.assign(entry, { status: "error", error: `Up to ${MAX_ATTACHMENTS} files per message.` });
+  } else if (file.size > MAX_ATTACHMENT_BYTES) {
+    Object.assign(entry, {
+      status: "error",
+      error: `Too large (${formatSize(file.size)}) — files can be up to ${formatSize(MAX_ATTACHMENT_BYTES)}.`,
+    });
+  }
+  state.attachments.push(entry);
+  renderAttachments();
+  if (entry.status === "error") return;
+
+  let result = null;
+  try {
+    result = await window.pywebview.api.stage_attachment(file.name, await readAsBase64(file));
+  } catch (e) {
+    result = null;
+  }
+
+  // Removed while it was being read: let go of the staged copy too.
+  if (!state.attachments.includes(entry)) {
+    if (result && result.id) window.pywebview.api.unstage_attachment(result.id);
+    return;
+  }
+  if (result && result.id) {
+    Object.assign(entry, { id: result.id, name: result.name, size: result.size, status: "ready" });
+  } else {
+    // The message names the file for anyone reading it alone; the chip
+    // already shows the name right above it.
+    let error = (result && result.error) || "This file could not be attached.";
+    if (error.startsWith(entry.name + " ")) {
+      error = error.slice(entry.name.length + 1);
+      error = error.charAt(0).toUpperCase() + error.slice(1);
+    }
+    Object.assign(entry, { status: "error", error });
+  }
+  renderAttachments();
+}
+
+function attachFiles(files) {
+  for (const file of Array.from(files || [])) attachOne(file);
+  promptEl.focus();
+}
+
+/* A hint in the empty field for a moment, rather than a dialog. */
+let placeholderTimer = null;
+function flashPlaceholder(message) {
+  promptEl.placeholder = message;
+  promptEl.focus();
+  clearTimeout(placeholderTimer);
+  placeholderTimer = setTimeout(() => { promptEl.placeholder = "Send a message…"; }, 3000);
+}
+
+$("attach-btn").addEventListener("click", () => $("file-input").click());
+$("file-input").addEventListener("change", (event) => {
+  attachFiles(event.target.files);
+  // Cleared so picking the same file again still fires "change".
+  event.target.value = "";
+});
+
+/* Drag and drop onto the chat column. dragenter/dragleave fire for every
+ * child crossed, so a counter -- not the last event -- says whether the
+ * pointer is still over the column. */
+const chatEl = $("chat");
+let dragDepth = 0;
+const carriesFiles = (event) =>
+  Array.from((event.dataTransfer && event.dataTransfer.types) || []).includes("Files");
+
+chatEl.addEventListener("dragenter", (event) => {
+  if (!carriesFiles(event)) return;
+  event.preventDefault();
+  dragDepth += 1;
+  $("drop-overlay").classList.remove("hidden");
+});
+chatEl.addEventListener("dragover", (event) => {
+  if (!carriesFiles(event)) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "copy";
+});
+chatEl.addEventListener("dragleave", (event) => {
+  if (!carriesFiles(event)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $("drop-overlay").classList.add("hidden");
+});
+chatEl.addEventListener("drop", (event) => {
+  if (!carriesFiles(event)) return;
+  event.preventDefault();
+  dragDepth = 0;
+  $("drop-overlay").classList.add("hidden");
+  attachFiles(event.dataTransfer.files);
+});
+
+/* A file dropped anywhere else would make the window navigate to it, which in
+ * the desktop app replaces BOBI with the file's contents and no way back. */
+for (const type of ["dragover", "drop"]) {
+  document.addEventListener(type, (event) => {
+    if (carriesFiles(event)) event.preventDefault();
+  });
 }
 
 /* ── Polling ─────────────────────────────────────────────── */

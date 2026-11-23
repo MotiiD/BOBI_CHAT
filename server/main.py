@@ -5,6 +5,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
+import attachments
 import blocks
 from context_store import ContextStore
 from llm_client import LLMError, make_client
@@ -341,9 +342,12 @@ def handle_request(request, store, client, config=None):
     # into the summary is simply not found, and nothing needs dropping.
     store.truncate_from(context, request.get("edit_of"))
 
-    store.append(
-        context, "user", request["prompt"], request.get("request_id")
-    )  # append() compacts
+    # This turn's files join its user message -- cut to a share of the budget
+    # -- so they stay in front of the model for as long as the turn does.
+    content, shortened = attachments.render(
+        request["prompt"], request.get("attachments"), attachments.budget_for(store)
+    )
+    store.append(context, "user", content, request.get("request_id"))  # append() compacts
 
     try:
         answer = call_llm(store.to_llm_messages(context), client, model)
@@ -371,9 +375,12 @@ def handle_request(request, store, client, config=None):
 
     store.append(context, "assistant", answer, request.get("request_id"))
     store.save(context)
+    reply = blocks.parse(answer)
+    if shortened:
+        reply.append(attachments.shortened_note(shortened))
     return {
         "status": "ok",
-        "blocks": blocks.parse(answer),
+        "blocks": reply,
         "usage": _usage(store, context),
     }
 

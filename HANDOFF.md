@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–15 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–16 done)*
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -503,7 +503,9 @@ One commit per task, each green on its own.
 same machine, server re-validates, web transport strips it); `attachments`
 ([{name, size, text}], this turn only, never history); `resume_of` +
 `approvals` ({call_id: "allow"|"deny"}). Responses gain
-`status: "needs_approval"` and block types `tool`, `approval`, `attachment`.
+`status: "needs_approval"` and block types `tool`, `approval`. (No
+`attachment` block: the file cards above a message are drawn by the app from
+the transcript's `{name, size}`, not sent by the server.)
 
 ### Task 14 — Startup launcher ✅ Done
 
@@ -559,12 +561,59 @@ with a fake bridge: dark and light, Stop state, 760 px wide, field growth
 capped at 190 px with the buttons pinned to the bottom edge. Suite unchanged
 at 363.
 
-### Task 16 — Text file attachments (both halves)  *(next)*
+### Task 16 — Text file attachments (both halves) ✅ Done
 Attach with **+** or drag & drop; app validates (≤ 10 MB, UTF-8/UTF-16, no
-NUL); history keeps names only; server inlines as fenced blocks with a token
-cap and a "[truncated]" note; `remote_server` caps the request body.
+NUL); history keeps names only; server inlines the files with a token cap and
+a "[truncated]" note; `remote_server` caps the request body.
 
-### Task 17 — Chat/Code toggle + folder chooser (local only)
+As built:
+- **App** (`app/api.py`): `stage_attachment(name, base64)` → `{id, name,
+  size}` or `{error}` (in words); `decode_text`, `clean_name`; at most 20
+  staged, 10 per message. `send_prompt(..., attachment_ids)` → `_queue_turn()`,
+  which `retry` and `edit_prompt` now call directly with the files reloaded
+  from `history/<...>/attachments/<request_id>.json` (written before the
+  request, removed with the turn, the edit, or the chat). The transcript holds
+  `attachments: [{name, size}]` only.
+- **Wire:** `attachments: [{name, size, text}]` on every request (`[]` when
+  none). Documented in the message-contract skill.
+- **Server** (`server/attachments.py`): `<file name="...">` tags after the
+  prompt in the user message; the turn's files share
+  `(budget − reserve) × 0.5` tokens, smallest first, cut at a line break; a
+  cut file adds an info box under the answer (`shortened_note`).
+- **Web:** `stage_attachment` / `unstage_attachment` allowlisted;
+  `MAX_BODY_BYTES` = 16 MB → 413, connection closed, body never read.
+- **UI:** `#attach-btn` shown, hidden `#file-input`, `#attach-list` chips
+  (loading / ready / error with the reason), `.turn-files` above a sent
+  message, `#drop-overlay`; a document-level drop guard so a stray drop can't
+  navigate the window away. Sending files with no words asks for words.
+- Checked in a browser against real web mode + the stub server: .py accepted,
+  .png and an 11 MB file refused with reasons, file echoed back by the stub,
+  drag & drop.
+- **Security review** (security-checker agent) found no traversal, XSS or
+  content leaks, and four web-mode resource problems, all fixed:
+  - Staged files live in one process-wide `api.STAGED` (`StagedFiles`) as
+    bytes, capped at 10 files and 20 MB per message (`MAX_MESSAGE_BYTES`),
+    100 MB across all profiles, with a 15-minute expiry.
+  - `remote_server` picks the body cap from the method before reading
+    (16 MB for `stage_attachment`, 2 MB otherwise). It reads in 64 KB
+    chunks, has a 30 s socket timeout and a 120 s whole-body deadline, and
+    allows 4 concurrent large uploads (more get a 503).
+  - `attachments._probe` keeps `estimate_tokens` off the part of a file that
+    cannot fit.
+  - `</file` (and near-misses like `</ file`) inside a file is escaped.
+
+  Accepted and not fixed:
+  - Disk filling through unauthenticated web mode. It is already possible
+    with plain prompts, and the per-message cap limits it.
+  - A 100 MB global cap that one heavy user can fill. That blocks
+    attachments for 15 minutes; it does not crash anything.
+
+**Done:** `tests/test_attachments.py`, `TestAttachments` in `test_server.py`,
+the attachment / `TestBodyLimit` / `TestUploadPressure` tests in
+`test_remote_server.py`, and `test_e_an_attached_file_reaches_the_model` in
+`test_end_to_end.py`. Suite: **429 run, OK (19 skipped)**.
+
+### Task 17 — Chat/Code toggle + folder chooser (local only)  *(next)*
 Slider in the topbar; each session has a fixed kind; sidebar filtered by kind;
 folder via `FileDialog.FOLDER`, recent folders remembered.
 

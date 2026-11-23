@@ -163,6 +163,20 @@ class TestEndToEnd(unittest.TestCase):
             [f for f in os.listdir(self.requests_dir) if f.endswith(".json")], []
         )
 
+    def test_e_an_attached_file_reaches_the_model(self):
+        # The stub echoes the whole user message, so a file that made it into
+        # context window 2 comes back in the reply.
+        api = self.make_api()
+        staged = api.stage_attachment("notes.txt", "dGhlIGZpbGUgYm9keQ==")  # "the file body"
+        sent = api.send_prompt("what is in the file?", attachment_ids=[staged["id"]])
+        response = self.wait_for_reply(api)
+
+        self.assertEqual(response["request_id"], sent["request_id"])
+        self.assertEqual(response["status"], "ok")
+        echoed = " ".join(b.get("content", "") for b in response["blocks"])
+        self.assertIn("the file body", echoed)
+        self.assertIn("notes.txt", echoed)
+
 
 if __name__ == "__main__":
     unittest.main()

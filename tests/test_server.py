@@ -452,6 +452,76 @@ class TestFailurePath(ServerTestCase):
         self.assertNotIn("sk-internal-9", result["blocks"][0]["content"])
 
 
+class TestAttachments(ServerTestCase):
+    """This turn's files join its user message; see server/attachments.py."""
+
+    def with_files(self, *files, prompt="what is in it?"):
+        request = self.request(prompt=prompt)
+        request["attachments"] = list(files)
+        return request
+
+    def test_the_model_sees_the_file_after_the_prompt(self):
+        client = FakeClient("it sets x")
+        server_main.handle_request(
+            self.with_files({"name": "a.py", "size": 5, "text": "x = 1"}), self.store, client
+        )
+        user = client.calls[0][-1]
+        self.assertEqual(user["role"], "user")
+        self.assertTrue(user["content"].startswith("what is in it?"))
+        self.assertIn('<file name="a.py">\nx = 1\n</file>', user["content"])
+
+    def test_the_file_stays_in_the_context_for_later_turns(self):
+        server_main.handle_request(
+            self.with_files({"name": "a.py", "text": "x = 1"}), self.store, FakeClient("ok")
+        )
+        context = self.store.load("sess-1")
+        self.assertIn("x = 1", context["messages"][0]["content"])
+
+    def test_a_request_without_the_field_is_unchanged(self):
+        # Written by an app from before attachments existed.
+        client = FakeClient("ok")
+        server_main.handle_request(self.request(prompt="hello"), self.store, client)
+        self.assertEqual(client.calls[0][-1]["content"], "hello")
+
+    def test_a_cut_file_is_admitted_to_under_the_answer(self):
+        result = server_main.handle_request(
+            self.with_files({"name": "huge.log", "text": "z" * 200000}),
+            self.store, FakeClient("partial answer"),
+        )
+        self.assertEqual(result["status"], "ok")
+        note = result["blocks"][-1]
+        self.assertEqual((note["type"], note["style"]), ("box", "info"))
+        self.assertIn("huge.log", note["content"])
+
+    def test_the_whole_turn_still_fits_the_budget(self):
+        server_main.handle_request(
+            self.with_files({"name": "huge.log", "text": "z" * 200000}),
+            self.store, FakeClient("ok"),
+        )
+        context = self.store.load("sess-1")
+        self.assertLessEqual(
+            self.store.count_tokens(context) + self.store.reserve_output_tokens,
+            self.store.budget_tokens,
+        )
+
+    def test_a_failed_call_still_stores_no_assistant_turn(self):
+        result = server_main.handle_request(
+            self.with_files({"name": "a.py", "text": "x = 1"}),
+            self.store, FakeClient(LLMError("network", "down")),
+        )
+        self.assertEqual(result["status"], "error")
+        roles = [m["role"] for m in self.store.load("sess-1")["messages"]]
+        self.assertEqual(roles, ["user"])
+
+    def test_garbage_in_the_field_is_ignored_not_fatal(self):
+        request = self.request(prompt="hello")
+        request["attachments"] = "not a list"
+        client = FakeClient("ok")
+        result = server_main.handle_request(request, self.store, client)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(client.calls[0][-1]["content"], "hello")
+
+
 class TestResponseEnvelope(ServerTestCase):
     def test_routing_fields_are_copied_from_the_request(self):
         result = server_main.handle_request(self.request(), self.store, None)

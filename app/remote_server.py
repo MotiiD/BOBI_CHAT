@@ -24,6 +24,7 @@ network can open this":
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -42,7 +43,31 @@ ALLOWED_METHODS = {
     "retry",
     "cancel",
     "poll_response",
+    "stage_attachment",
+    "unstage_attachment",
 }
+
+# The largest request body accepted, by method. A file upload is at most
+# 10 MB (api.MAX_ATTACHMENT_BYTES), which is 13.4 MB as base64 inside JSON;
+# nothing else comes near that, and a long pasted prompt fits in the small
+# cap. The cap is chosen from the URL before a byte of the body is read:
+# anyone who can reach the port can claim any Content-Length.
+MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_SMALL_BODY_BYTES = 2 * 1024 * 1024
+LARGE_BODY_METHODS = {"stage_attachment"}
+
+# At most this many large bodies are being received at once; the rest are
+# told to try again (503) instead of each holding 16 MB of buffer.
+MAX_CONCURRENT_UPLOADS = 4
+
+# A connection that goes quiet this long is dropped, so a client that sends
+# headers and then nothing cannot hold a thread and a buffer forever.
+SOCKET_TIMEOUT_SECONDS = 30
+# And a whole body must arrive within this, so one that trickles a byte just
+# inside the timeout each time cannot hold an upload slot forever either.
+# 16 MB in two minutes is ~140 KB/s -- slow Wi-Fi, not a stalled client.
+BODY_DEADLINE_SECONDS = 120
+READ_CHUNK = 64 * 1024
 
 # Handled by the server itself rather than by an Api, because they are what the
 # caller uses to find out which Api it should be talking to. These are the only
@@ -75,9 +100,14 @@ def _make_handler(profiles, web_dir, log):
     # profile registry itself is shared, and one profile open in two tabs is
     # the same Api twice.
     lock = threading.Lock()
+    uploads = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
     web_dir_norm = os.path.normpath(web_dir)
 
     class Handler(BaseHTTPRequestHandler):
+        # StreamRequestHandler applies this to the socket: reads that stall
+        # raise instead of waiting forever.
+        timeout = SOCKET_TIMEOUT_SECONDS
+
         def log_message(self, fmt, *args):
             log(f"web: {self.address_string()} {fmt % args}")
 
@@ -152,7 +182,7 @@ def _make_handler(profiles, web_dir, log):
                 return
 
             method = self.path[len("/api/") :]
-            args = self._read_args()
+            args = self._read_args(method)
             if args is None:
                 return
 
@@ -184,10 +214,57 @@ def _make_handler(profiles, web_dir, log):
                 return
             self._send_json(200, result)
 
-        def _read_args(self):
+        def _refuse(self, status, message):
+            # Refused unread: the connection is closed after this reply, so
+            # an unread body cannot be mistaken for the next request.
+            self.close_connection = True
+            self._send_json(status, {"error": message})
+
+        def _read_body(self, length):
+            """Read exactly `length` bytes, growing only as they arrive.
+
+            rfile.read(n) would reserve all n bytes up front, before the
+            client has sent any of them.
+            """
+            body = bytearray()
+            deadline = time.monotonic() + BODY_DEADLINE_SECONDS
+            while len(body) < length:
+                if time.monotonic() > deadline:
+                    return None
+                chunk = self.rfile.read(min(READ_CHUNK, length - len(body)))
+                if not chunk:
+                    return None
+                body += chunk
+            return bytes(body)
+
+        def _read_args(self, method):
             """The positional arguments for this call, or None after replying."""
-            length = int(self.headers.get("Content-Length", 0) or 0)
-            raw = self.rfile.read(length) if length else b"[]"
+            large = method in LARGE_BODY_METHODS
+            limit = MAX_BODY_BYTES if large else MAX_SMALL_BODY_BYTES
+            try:
+                length = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > limit:
+                self._refuse(413, "request too large")
+                return None
+
+            busy = large and length > MAX_SMALL_BODY_BYTES
+            if busy and not uploads.acquire(blocking=False):
+                self._refuse(503, "busy, try again")
+                return None
+            try:
+                raw = self._read_body(length) if length else b"[]"
+            except OSError:
+                # Includes the socket timeout. Nobody is left to answer.
+                self.close_connection = True
+                return None
+            finally:
+                if busy:
+                    uploads.release()
+            if raw is None:
+                self.close_connection = True
+                return None
             try:
                 # Decoded explicitly: json.loads() on BYTES raises
                 # UnicodeDecodeError for anything that is not valid UTF-8, and

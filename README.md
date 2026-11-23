@@ -146,8 +146,14 @@ of its logic.
 - Inline **bold** and `code` within a paragraph, heading, or callout — sent as
   styled spans, not markup, so the front end still never parses text.
 - A model picker and a mode picker (Default, Code, Explain, ... — whatever
-  `server/config.json` defines) right in the composer. Retry resends under the
-  same model and mode the turn was originally sent with.
+  `server/config.json` defines) in the row under the message box. Retry
+  resends under the same model and mode the turn was originally sent with.
+- **Attach text and code files** — with the **+** button or by dragging them
+  onto the chat — in both the desktop window and web mode. Up to 10 files per
+  message, 10 MB each and 20 MB together; images, PDFs and other binary files are refused with a
+  reason. The model sees each file after your message, trimmed to fit the
+  context budget (and says so under the answer when it had to trim). Retry and
+  Edit send the same files again.
 - Right-to-left languages (Hebrew, Arabic) lay out correctly — the composer,
   bubbles, and rendered blocks all pick direction per-message rather than
   assuming left-to-right.

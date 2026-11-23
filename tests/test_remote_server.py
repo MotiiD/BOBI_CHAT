@@ -7,15 +7,20 @@ FakeLLM: the thing worth pinning is how the server behaves as a server, not
 how its internals happen to be organised.
 """
 
+import base64
+import http.client
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
@@ -268,6 +273,137 @@ class TestApiDispatch(RemoteServerTestCase):
         self.assertEqual(status, 500)
         self.assertEqual(set(body), {"error"})
         self.assertNotIn("Traceback", body["error"])
+
+    def test_files_can_be_attached_over_the_network(self):
+        status, staged = self.post(
+            "/api/stage_attachment",
+            ["notes.txt", base64.b64encode(b"remote file").decode("ascii")],
+            profile=self.profile,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(staged["name"], "notes.txt")
+
+        status, sent = self.post(
+            "/api/send_prompt", ["read it", "", "", "", [staged["id"]]],
+            profile=self.profile,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(sent["attachments"], [{"name": "notes.txt", "size": 11}])
+
+    def test_unstaging_is_reachable_too(self):
+        status, body = self.post("/api/unstage_attachment", ["nope"], profile=self.profile)
+        self.assertEqual((status, body), (200, {"removed": False}))
+
+
+class TestBodyLimit(RemoteServerTestCase):
+    """Anyone who can reach the port can claim any Content-Length."""
+
+    def setUp(self):
+        super().setUp()
+        self.serve()
+
+    def raw_post(self, length_header, body=b"", path="/api/list_profiles"):
+        host, port = self.base[len("http://"):].split(":")
+        conn = http.client.HTTPConnection(host, int(port), timeout=5)
+        try:
+            conn.putrequest("POST", path)
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", length_header)
+            conn.endheaders()
+            if body:
+                conn.send(body)
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    def test_an_oversized_body_is_refused_unread(self):
+        # Claimed, never sent: had the server tried to read it, this would
+        # hang until the timeout instead of answering at once.
+        self.assertEqual(
+            self.raw_post(str(remote_server.MAX_BODY_BYTES + 1), path="/api/stage_attachment"),
+            413,
+        )
+
+    def test_only_an_upload_may_be_large(self):
+        # Chosen from the URL before reading: every other call is small.
+        just_over = str(remote_server.MAX_SMALL_BODY_BYTES + 1)
+        self.assertEqual(self.raw_post(just_over, path="/api/send_prompt"), 413)
+        self.assertEqual(self.raw_post(just_over, path="/api/anything"), 413)
+
+    def test_a_nonsense_length_is_refused(self):
+        self.assertEqual(self.raw_post("-5"), 413)
+        self.assertEqual(self.raw_post("lots"), 413)
+
+    def test_the_cap_fits_the_largest_attachment(self):
+        import api as api_module
+
+        encoded = (api_module.MAX_ATTACHMENT_BYTES + 2) // 3 * 4
+        self.assertGreater(remote_server.MAX_BODY_BYTES, encoded + 1024)
+
+    def test_the_server_still_answers_afterwards(self):
+        self.raw_post(str(remote_server.MAX_BODY_BYTES + 1))
+        self.assertEqual(self.post("/api/list_profiles")[0], 200)
+
+
+class TestUploadPressure(RemoteServerTestCase):
+    def test_too_many_large_uploads_at_once_are_told_to_wait(self):
+        with mock.patch.object(remote_server, "MAX_CONCURRENT_UPLOADS", 0):
+            self.serve()
+        host, port = self.base[len("http://"):].split(":")
+        conn = http.client.HTTPConnection(host, int(port), timeout=5)
+        try:
+            conn.putrequest("POST", "/api/stage_attachment")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(remote_server.MAX_SMALL_BODY_BYTES + 1))
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 503)
+        finally:
+            conn.close()
+
+    def test_a_trickled_body_is_cut_off(self):
+        # Each byte arrives well inside the socket timeout, so only an overall
+        # deadline stops this from holding the slot forever.
+        with mock.patch.object(remote_server, "BODY_DEADLINE_SECONDS", 0.3), \
+             mock.patch.object(remote_server, "READ_CHUNK", 1):
+            self.serve()
+            host, port = self.base[len("http://"):].split(":")
+            sock = socket.create_connection((host, int(port)), timeout=5)
+            try:
+                sock.sendall(
+                    b"POST /api/list_profiles HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: 50\r\n\r\n"
+                )
+                closed = False
+                for _ in range(40):
+                    try:
+                        sock.sendall(b" ")
+                    except OSError:
+                        closed = True
+                        break
+                    time.sleep(0.05)
+                if not closed:
+                    sock.settimeout(2)
+                    closed = sock.recv(1024) == b""
+                self.assertTrue(closed)
+            finally:
+                sock.close()
+
+    def test_a_silent_client_is_dropped(self):
+        # Headers, a promised body, then nothing: without a socket timeout
+        # this held a thread and its buffer for as long as the client liked.
+        with mock.patch.object(remote_server, "SOCKET_TIMEOUT_SECONDS", 0.5):
+            self.serve()
+        host, port = self.base[len("http://"):].split(":")
+        sock = socket.create_connection((host, int(port)), timeout=5)
+        try:
+            sock.sendall(
+                b"POST /api/list_profiles HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 10\r\n\r\n"
+            )
+            # The server gives up and closes: recv returns b"" well inside 5s.
+            self.assertEqual(sock.recv(1024), b"")
+        finally:
+            sock.close()
 
 
 class TestNoAuth(RemoteServerTestCase):

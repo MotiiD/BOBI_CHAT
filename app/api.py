@@ -6,8 +6,11 @@ it. Everything here is called from JavaScript, so every method must return
 JSON-serialisable data and must never raise into the bridge.
 """
 
+import base64
+import codecs
 import os
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +19,28 @@ sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "contract")
 )
 from queue_io import atomic_write_json, list_json, read_json
+
+# Attachments: text and code files only, sent with one message.
+#
+# The caps are about the queue and this process's memory, not the model: a
+# request file is written and read whole, and the server trims what it hands
+# the model to fit the context budget anyway (server/attachments.py).
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024       # one file
+MAX_MESSAGE_BYTES = 20 * 1024 * 1024          # all the files of one message
+MAX_ATTACHMENTS = 10                          # files per message
+MAX_NAME_LENGTH = 120
+
+# Files attached but not yet sent, across EVERY Api in this process. Web mode
+# builds one Api per profile and anyone on the network can create profiles, so
+# a per-Api cap alone bounds nothing. Unsent files are let go after a while.
+MAX_STAGED_TOTAL_BYTES = 100 * 1024 * 1024
+STAGED_TTL_SECONDS = 15 * 60
+
+# Beside the transcripts: history/<...>/attachments/<request_id>.json holds the
+# text of the files sent with that turn, so Retry and Edit can send them again.
+# The transcript itself keeps only names and sizes -- load_session() hands the
+# whole transcript to the page, and it must not carry megabytes of file text.
+ATTACHMENTS_DIR = "attachments"
 
 # How recently the server must have looked alive for the app to call it online,
 # and how long a previously-good server keeps that status once its heartbeat
@@ -35,6 +60,105 @@ DEFAULT_REQUEST_TIMEOUT = 180.0
 def plain_text(blocks):
     """Flatten blocks for searching and for the sidebar preview."""
     return " ".join(b.get("content", b.get("text", "")) for b in blocks).strip()
+
+
+def decode_text(raw):
+    """The text inside an uploaded file, or None if it is not a text file.
+
+    UTF-8 (with or without a BOM) and UTF-16 with a BOM -- what editors on
+    Windows actually write. A NUL byte anywhere means binary: no text format
+    the model could read contains one.
+    """
+    try:
+        if raw.startswith(codecs.BOM_UTF8):
+            text = raw[len(codecs.BOM_UTF8):].decode("utf-8")
+        elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            text = raw.decode("utf-16")
+        else:
+            text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if "\x00" in text:
+        return None
+    return text.replace("\r\n", "\n")
+
+
+def clean_name(name):
+    """A file name fit to show and to send: no folders, no control characters."""
+    name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c for c in name if c.isprintable()).strip()
+    return (name or "file.txt")[:MAX_NAME_LENGTH]
+
+
+def format_size(size):
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size} bytes"
+
+
+class StagedFiles:
+    """Files between "attach" and "send", for every Api in the process.
+
+    Held as the validated BYTES, not decoded text: a Python str can take four
+    bytes per character, so 10 MB of mostly-ASCII text with one emoji in it
+    would sit in memory as 40 MB.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self._lock = threading.Lock()
+        self._files = {}   # id -> {"owner", "name", "size", "raw", "at"}
+        self._clock = clock
+
+    def _prune(self, now):
+        for key in [k for k, f in self._files.items() if now - f["at"] > STAGED_TTL_SECONDS]:
+            del self._files[key]
+
+    def add(self, owner, name, raw):
+        """(id, None) once held, or (None, reason) if it would not fit."""
+        with self._lock:
+            now = self._clock()
+            self._prune(now)
+            mine = [f for f in self._files.values() if f["owner"] == owner]
+            if len(mine) >= MAX_ATTACHMENTS:
+                return None, f"Up to {MAX_ATTACHMENTS} files can go with one message."
+            if sum(f["size"] for f in mine) + len(raw) > MAX_MESSAGE_BYTES:
+                return None, (
+                    f"The files of one message can total up to "
+                    f"{format_size(MAX_MESSAGE_BYTES)}."
+                )
+            total = sum(f["size"] for f in self._files.values())
+            if total + len(raw) > MAX_STAGED_TOTAL_BYTES:
+                return None, "Too many files are waiting to be sent right now. Try again in a few minutes."
+            key = str(uuid.uuid4())
+            self._files[key] = {"owner": owner, "name": name, "size": len(raw),
+                                "raw": raw, "at": now}
+            return key, None
+
+    def get(self, owner, keys):
+        """The owner's files for these ids, in order. Unknown ids are skipped."""
+        with self._lock:
+            self._prune(self._clock())
+            return [
+                {"name": f["name"], "size": f["size"], "text": decode_text(f["raw"]) or ""}
+                for f in (self._files.get(k) for k in keys)
+                if f is not None and f["owner"] == owner
+            ]
+
+    def discard(self, owner, keys):
+        removed = False
+        with self._lock:
+            for key in keys:
+                f = self._files.get(key)
+                if f is not None and f["owner"] == owner:
+                    del self._files[key]
+                    removed = True
+        return removed
+
+
+# One per process; see StagedFiles.
+STAGED = StagedFiles()
 
 
 class Api:
@@ -60,6 +184,10 @@ class Api:
 
         # request_id -> the monotonic time we sent it, so we can time out.
         self._pending = {}
+
+        # Whose files these are in the shared STAGED store. Not client_id: an
+        # id that is never sent anywhere cannot be guessed by another profile.
+        self._owner = str(uuid.uuid4())
 
         # Heartbeat tracking; see get_status().
         self._last_good_at = None    # monotonic time the server last looked alive
@@ -149,14 +277,88 @@ class Api:
     def delete_session(self, session_id):
         if session_id not in self._sessions:
             return {"deleted": False}
-        del self._sessions[session_id]
+        session = self._sessions.pop(session_id)
         try:
             os.remove(os.path.join(self.history_dir, f"{session_id}.json"))
         except OSError:
             pass
+        self._drop_attachments(session["messages"])
         if self._current_session_id == session_id:
             self._current_session_id = None
         return {"deleted": True}
+
+    # -- Attachments --
+
+    def stage_attachment(self, name, data):
+        """Hold one file for the next message.
+
+        `data` is the file's bytes as base64 -- the only way to get bytes
+        across both the js_api bridge and web mode's JSON. Returns
+        {"id", "name", "size"} -- never the text, which the page already has --
+        or {"error": "..."} in words the user can act on.
+        """
+        name = clean_name(name)
+        if not isinstance(data, str):
+            return {"error": f"{name} could not be read."}
+
+        limit = format_size(MAX_ATTACHMENT_BYTES)
+        # Checked before decoding: base64 is 4 characters per 3 bytes, so an
+        # oversized file is refused without allocating it twice.
+        if len(data) > (MAX_ATTACHMENT_BYTES + 2) // 3 * 4:
+            return {"error": f"{name} is too large -- files can be up to {limit}."}
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError:
+            return {"error": f"{name} could not be read."}
+        if len(raw) > MAX_ATTACHMENT_BYTES:
+            return {"error": f"{name} is too large -- files can be up to {limit}."}
+
+        text = decode_text(raw)
+        if text is None:
+            return {
+                "error": f"{name} is not a text file. "
+                "Only text and code files can be attached."
+            }
+        del text  # validated; the bytes are what is kept (see StagedFiles)
+
+        attachment_id, refused = STAGED.add(self._owner, name, raw)
+        if refused:
+            return {"error": refused}
+        return {"id": attachment_id, "name": name, "size": len(raw)}
+
+    def unstage_attachment(self, attachment_id):
+        return {"removed": STAGED.discard(self._owner, [attachment_id])}
+
+    def _attachments_path(self, request_id):
+        return os.path.join(self.history_dir, ATTACHMENTS_DIR, f"{request_id}.json")
+
+    def _save_attachments(self, request_id, files):
+        try:
+            os.makedirs(os.path.join(self.history_dir, ATTACHMENTS_DIR), exist_ok=True)
+            atomic_write_json(self._attachments_path(request_id), files)
+        except OSError as exc:
+            # The turn still goes out; only a later Retry or Edit would be
+            # missing its files.
+            self._log(f"Could not keep the attachments of {request_id[:8]}: {exc}")
+
+    def _load_attachments(self, request_id):
+        data = read_json(self._attachments_path(request_id))
+        if not isinstance(data, list):
+            return []
+        return [
+            f for f in data
+            if isinstance(f, dict)
+            and isinstance(f.get("name"), str)
+            and isinstance(f.get("text"), str)
+        ]
+
+    def _drop_attachments(self, messages):
+        for message in messages:
+            if message.get("role") == "user" and message.get("attachments"):
+                try:
+                    os.remove(self._attachments_path(message["request_id"]))
+                except (OSError, KeyError):
+                    pass
 
     # -- Server status --
 
@@ -257,7 +459,7 @@ class Api:
 
     # -- Queue --
 
-    def send_prompt(self, text, model=None, mode=None, edit_of=""):
+    def send_prompt(self, text, model=None, mode=None, edit_of="", attachment_ids=None):
         """Queue one turn.
 
         `edit_of` names a turn this one replaces -- an edit of an earlier
@@ -265,7 +467,18 @@ class Api:
         everything after it from context window 2 before adding this one. It is
         a request_id and never history: the app still gets no vote over what
         the model is shown, only over which of its own turns is being redone.
+
+        `attachment_ids` are ids stage_attachment() handed out. Their files go
+        with this turn only; an unknown id is skipped.
         """
+        ids = [i for i in (attachment_ids or []) if isinstance(i, str)]
+        files = STAGED.get(self._owner, ids)
+        sent = self._queue_turn(text, model, mode, edit_of, files)
+        if sent:
+            STAGED.discard(self._owner, ids)
+        return sent
+
+    def _queue_turn(self, text, model, mode, edit_of, files):
         text = (text or "").strip()
         if not text:
             return None
@@ -275,6 +488,15 @@ class Api:
         session_id = self._current_session_id
         request_id = str(uuid.uuid4())
         now = self._now()
+        files = [
+            {"name": f["name"], "size": f.get("size", len(f["text"])), "text": f["text"]}
+            for f in files
+        ]
+
+        # Kept before the request goes out, so there is never a turn on the
+        # wire whose files Retry could not find again.
+        if files:
+            self._save_attachments(request_id, files)
 
         try:
             atomic_write_json(
@@ -292,6 +514,9 @@ class Api:
                     # "" for an ordinary turn; the server treats a missing or
                     # empty value as "nothing to unwind".
                     "edit_of": (edit_of or "").strip(),
+                    # This turn's files, like the prompt: content the user is
+                    # sending now, never anything from earlier in the chat.
+                    "attachments": files,
                     "created_at": now,
                 },
             )
@@ -300,23 +525,27 @@ class Api:
             # permissions changed, disk full) -- must never raise into the
             # JS bridge, or the UI is left stuck on "waiting for a reply".
             self._log(f"Could not write request {request_id[:8]} to queue: {exc}")
+            if files:
+                self._drop_attachments([{"role": "user", "request_id": request_id,
+                                         "attachments": files}])
             return None
         self._pending[request_id] = time.monotonic()
 
         session = self._sessions[session_id]
-        session["messages"].append(
-            {
-                "role": "user",
-                "text": text,
-                "request_id": request_id,
-                "timestamp": now,
-                # Kept on the turn so Retry resends under the same model and
-                # mode the user originally chose, not whatever the pickers
-                # happen to show now.
-                "model": (model or "").strip(),
-                "mode": (mode or "").strip(),
-            }
-        )
+        message = {
+            "role": "user",
+            "text": text,
+            "request_id": request_id,
+            "timestamp": now,
+            # Kept on the turn so Retry resends under the same model and
+            # mode the user originally chose, not whatever the pickers
+            # happen to show now.
+            "model": (model or "").strip(),
+            "mode": (mode or "").strip(),
+        }
+        if files:
+            message["attachments"] = [{"name": f["name"], "size": f["size"]} for f in files]
+        session["messages"].append(message)
         session["updated_at"] = now
         if sum(1 for m in session["messages"] if m["role"] == "user") == 1:
             session["title"] = text[:50] + ("..." if len(text) > 50 else "")
@@ -326,6 +555,7 @@ class Api:
             "request_id": request_id,
             "session_id": session_id,
             "title": session["title"],
+            "attachments": message.get("attachments", []),
         }
 
     def retry(self, request_id):
@@ -358,12 +588,17 @@ class Api:
         prompt = original["text"]
         model = original.get("model", "")
         mode = original.get("mode", "")
+        files = self._load_attachments(request_id) if original.get("attachments") else []
 
         session["messages"] = [
             m for m in session["messages"] if m.get("request_id") != request_id
         ]
         self._save_session(session["session_id"])
-        return self.send_prompt(prompt, model, mode, edit_of=request_id)
+        sent = self._queue_turn(prompt, model, mode, request_id, files)
+        if sent:
+            # Kept again under the new turn's id by _queue_turn().
+            self._drop_attachments([original])
+        return sent
 
     def edit_prompt(self, request_id, text, model=None, mode=None):
         """Reword an earlier question and ask it again from that point.
@@ -422,7 +657,11 @@ class Api:
         if not any(m["role"] == "user" for m in kept):
             session["title"] = "New Chat"
 
-        sent = self.send_prompt(text, model, mode, edit_of=request_id)
+        sent = self._queue_turn(
+            text, model, mode, request_id,
+            # An edit rewords the question; the files asked about stay.
+            self._load_attachments(request_id) if original.get("attachments") else [],
+        )
         if sent is None:
             # The queue refused the write, so nothing was asked and nothing
             # should have been thrown away. Put the conversation back rather
@@ -431,6 +670,8 @@ class Api:
             session["messages"] = kept + dropped
             session["title"] = title
             self._save_session(session["session_id"])
+        else:
+            self._drop_attachments(dropped)
         return sent
 
     def cancel(self, request_id):

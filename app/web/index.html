@@ -66,27 +66,42 @@
 
       <div id="scroll-hint" class="scroll-hint hidden">New messages ↓</div>
 
+      <!-- Shown while files are dragged over the chat. pointer-events:none,
+           so the drop lands on #chat underneath it. -->
+      <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+        <div class="drop-card">
+          <span class="drop-title">Drop files to attach</span>
+          <span class="drop-sub">Text and code files, up to 10 MB each</span>
+        </div>
+      </div>
+
       <!-- One box, one row under it -- the layout Claude desktop uses.
 
            In the box: attach on the left, the field, send on the right.
            Under it: the working folder on the left (Code mode only), the
            mode and model pickers on the right.
 
-           The attach button and the folder button are in the markup now
-           and hidden until the features behind them exist (HANDOFF Tasks
-           16 and 17); a control that does nothing is worse than none. -->
+           The folder button is in the markup now and hidden until Code mode
+           exists (HANDOFF Task 17); a control that does nothing is worse
+           than none. -->
       <form id="composer" class="composer" autocomplete="off">
         <div class="composer-box">
-          <button id="attach-btn" class="composer-icon hidden" type="button"
-                  title="Attach files" aria-label="Attach files">+</button>
-          <!-- dir="auto" lets the browser pick direction from the first strong
-               character, so Hebrew types right-to-left without forcing RTL on
-               English. -->
-          <textarea id="prompt" rows="1" placeholder="Send a message…"
-                    dir="auto" spellcheck="false"></textarea>
-          <button id="send" class="send-btn" type="submit"
-                  title="Send (Enter) · Shift+Enter for a new line"
-                  aria-label="Send">↑</button>
+          <!-- Files waiting to go with the next message. -->
+          <div id="attach-list" class="attach-list hidden"></div>
+          <div class="composer-row">
+            <button id="attach-btn" class="composer-icon" type="button"
+                    title="Attach text or code files (up to 10 MB each)"
+                    aria-label="Attach files">+</button>
+            <!-- dir="auto" lets the browser pick direction from the first strong
+                 character, so Hebrew types right-to-left without forcing RTL on
+                 English. -->
+            <textarea id="prompt" rows="1" placeholder="Send a message…"
+                      dir="auto" spellcheck="false"></textarea>
+            <button id="send" class="send-btn" type="submit"
+                    title="Send (Enter) · Shift+Enter for a new line"
+                    aria-label="Send">↑</button>
+          </div>
+          <input id="file-input" type="file" multiple hidden>
         </div>
 
         <div class="composer-bar">
