@@ -154,6 +154,14 @@ of its logic.
   reason. The model sees each file after your message, trimmed to fit the
   context budget (and says so under the answer when it had to trim). Retry and
   Edit send the same files again.
+- **Chat and Code** (desktop window only). A slider at the top of the sidebar
+  switches between two kinds of session; each lists its own. A Code session
+  works in a folder on this computer: pick it under the message box (recent
+  folders, or **Choose a folder…** for the system dialog). Ctrl+1 / Ctrl+2
+  switch modes. Web mode is Chat only — a browser on the network never gets
+  to choose a folder on this machine. *For now a Code session answers like a
+  chat; the tools that read and change files in the folder come with HANDOFF
+  Tasks 18–21.*
 - Right-to-left languages (Hebrew, Arabic) lay out correctly — the composer,
   bubbles, and rendered blocks all pick direction per-message rather than
   assuming left-to-right.

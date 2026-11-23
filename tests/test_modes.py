@@ -140,6 +140,16 @@ class TestAppMode(ModeTestCase):
         # selected or copied.
         self.assertTrue(window["text_select"])
 
+    def test_the_window_has_code_mode_and_web_mode_does_not(self):
+        self.write_config(web_mode=False)
+        main.main()
+        self.assertEqual(
+            fake_webview.windows[0]["js_api"].get_features(), {"code_mode": True}
+        )
+        registry = main._registry(main.load_config())
+        profile = registry.create("Someone")["id"]
+        self.assertEqual(registry.api_for(profile).get_features(), {"code_mode": False})
+
     def test_app_mode_starts_no_server(self):
         # The whole point of the split: a desktop window must not quietly be
         # serving the network as well.

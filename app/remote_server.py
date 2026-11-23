@@ -45,6 +45,10 @@ ALLOWED_METHODS = {
     "poll_response",
     "stage_attachment",
     "unstage_attachment",
+    # Answers {"code_mode": false} here. The folder methods -- choose_folder,
+    # set_workspace, get_recent_folders -- are deliberately NOT listed: Code
+    # mode works on this machine's folders and is the desktop window's alone.
+    "get_features",
 }
 
 # The largest request body accepted, by method. A file upload is at most

@@ -294,6 +294,19 @@ class TestApiDispatch(RemoteServerTestCase):
         status, body = self.post("/api/unstage_attachment", ["nope"], profile=self.profile)
         self.assertEqual((status, body), (200, {"removed": False}))
 
+    def test_code_mode_is_off_over_the_network(self):
+        status, body = self.post("/api/get_features", profile=self.profile)
+        self.assertEqual((status, body), (200, {"code_mode": False}))
+        status, created = self.post("/api/new_session", ["code"], profile=self.profile)
+        self.assertEqual(created["kind"], "chat")
+
+    def test_the_folder_calls_are_not_reachable(self):
+        # Even existing on Api, they are the desktop window's alone: a browser
+        # on the LAN must never pick a folder on this machine.
+        for method in ("choose_folder", "set_workspace", "get_recent_folders"):
+            status, _ = self.post(f"/api/{method}", ["C:\\"], profile=self.profile)
+            self.assertEqual(status, 404, method)
+
 
 class TestBodyLimit(RemoteServerTestCase):
     """Anyone who can reach the port can claim any Content-Length."""

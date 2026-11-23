@@ -36,7 +36,7 @@ if (REMOTE) {
     "get_sessions", "new_session", "load_session", "rename_session",
     "delete_session", "get_status", "send_prompt", "edit_prompt", "retry",
     "cancel", "poll_response", "list_profiles", "create_profile",
-    "stage_attachment", "unstage_attachment",
+    "stage_attachment", "unstage_attachment", "get_features",
   ];
 
   const callRemote = (method) => async (...args) => {
@@ -108,6 +108,11 @@ const state = {
   // Files waiting to go with the next message, in the order they were added:
   // { key, id, name, size, status: "loading" | "ready" | "error", error }.
   attachments: [],
+  // "chat" or "code". The sidebar lists only this kind's sessions; the open
+  // session is always one of them.
+  kind: "chat",
+  workspace: "",       // the open Code session's folder, "" if none yet
+  codeMode: false,     // get_features(): false in web mode
 };
 
 const $ = (id) => document.getElementById(id);
@@ -258,9 +263,12 @@ function renderSessions() {
   const list = $("session-list");
   list.replaceChildren();
 
-  const visible = state.sessions.filter(matchesSearch);
+  const visible = state.sessions
+    .filter((s) => (s.kind || "chat") === state.kind)
+    .filter(matchesSearch);
   if (!visible.length) {
-    list.append(el("div", "session-meta", state.search ? "No matches" : "No chats yet"));
+    const none = state.kind === "code" ? "No code sessions yet" : "No chats yet";
+    list.append(el("div", "session-meta", state.search ? "No matches" : none));
     return;
   }
 
@@ -281,6 +289,7 @@ function sessionRow(session) {
   row.append(autoDir(el("div", "session-title", session.title || "New Chat")));
 
   const parts = [relativeTime(session.updated_at)];
+  if (session.kind === "code" && session.workspace) parts.push(baseName(session.workspace));
   if (session.message_count) parts.push(`${session.message_count} msg`);
   if (state.pending[session.session_id]) parts.push("thinking…");
   row.append(el("div", "session-meta", parts.filter(Boolean).join(" · ")));
@@ -322,6 +331,8 @@ function sessionRow(session) {
       state.currentSessionId = null;
       state.messages = [];
       state.editing = null;
+      state.workspace = "";
+      showWorkspace();
       $("chat-title").textContent = "New Chat";
       updateMeter(null);
       setBusy(false);
@@ -601,6 +612,21 @@ function renderMessages() {
 
 function emptyState() {
   const wrap = el("div", "empty");
+  if (state.kind === "code") {
+    wrap.append(el("div", "empty-mark", "</>"));
+    wrap.append(el("h2", null, "What are we working on?"));
+    if (state.workspace) {
+      wrap.append(autoDir(el("p", null, `Working in ${state.workspace}`)));
+    } else {
+      wrap.append(el("p", null, "Code mode works in a folder on this computer."));
+      const pick = el("button", "empty-folder");
+      pick.type = "button";
+      pick.append(folderIcon(), el("span", null, "Choose a folder to work in"));
+      pick.addEventListener("click", () => openFolderMenu());
+      wrap.append(pick);
+    }
+    return wrap;
+  }
   wrap.append(el("div", "empty-mark", "✳"));
   wrap.append(el("h2", null, "How can I help?"));
   wrap.append(el("p", null, "Chats are saved locally and listed on the left."));
@@ -928,6 +954,11 @@ async function openSession(sessionId) {
   if (!session) return;
   state.currentSessionId = session.session_id;
   state.messages = session.messages || [];
+  // The session decides the mode, not the other way round: opening a Code
+  // session (from a search, or at boot) switches the window to Code.
+  showKind(session.kind || "chat");
+  state.workspace = session.workspace || "";
+  showWorkspace();
   // An editor open on the session being left would reopen on whichever turn
   // in the new one happens to share its request_id -- nothing does, so it
   // would simply never close.
@@ -945,7 +976,7 @@ async function openSession(sessionId) {
 }
 
 async function startNewChat() {
-  const session = await window.pywebview.api.new_session();
+  const session = await window.pywebview.api.new_session(state.kind);
   if (!session) {
     // Reading session_id off a null answer is what used to take boot() down
     // with it, and a dead boot is invisible: no poll loop, no status, no
@@ -957,6 +988,9 @@ async function startNewChat() {
   state.messages = [];
   state.editing = null;
   state.editDraft = "";
+  showKind(session.kind || "chat");
+  state.workspace = session.workspace || "";
+  showWorkspace();
   $("chat-title").textContent = session.title;
   setBusy(false);
   renderMessages();
@@ -1027,6 +1061,14 @@ $("composer").addEventListener("submit", async (event) => {
   const ready = state.attachments.filter((a) => a.status === "ready");
   if (!text) {
     if (ready.length) flashPlaceholder("Add a message to go with the files…");
+    return;
+  }
+  // The open session was deleted: start one of the kind on screen, rather
+  // than let the bridge fall back to a Chat.
+  if (!state.currentSessionId) await startNewChat();
+  if (state.kind === "code" && !state.workspace) {
+    flashPlaceholder("Choose a folder to work in first…");
+    openFolderMenu();
     return;
   }
 
@@ -1127,6 +1169,158 @@ async function retryTurn(requestId) {
   renderMessages();
   await refreshSessions();
 }
+
+/* ── Chat / Code ─────────────────────────────────────────── */
+
+/* Two kinds of session, one window. Code mode is the desktop window's alone:
+ * its sessions work in a folder on this computer, so a browser on the network
+ * never sees the switch (get_features() says code_mode: false there, and the
+ * server refuses the folder calls whatever the page does). */
+
+const PLACEHOLDERS = {
+  chat: "Send a message…",
+  code: "Ask BOBI to work on your code…",
+};
+
+function baseName(path) {
+  const parts = String(path || "").split(/[\\/]+/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path || "");
+}
+
+function folderIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("class", "bar-icon");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M1.5 4.5v8h13v-6.5h-6.5l-1.5-1.5z");
+  svg.append(path);
+  return svg;
+}
+
+/* Paint the window for one kind. Does not open or create a session. */
+function showKind(kind) {
+  state.kind = kind === "code" && state.codeMode ? "code" : "chat";
+  const code = state.kind === "code";
+
+  const sw = $("kind-switch");
+  sw.dataset.kind = state.kind;
+  for (const button of sw.querySelectorAll("button[data-kind]")) {
+    button.setAttribute("aria-selected", String(button.dataset.kind === state.kind));
+  }
+  $("folder-btn").classList.toggle("hidden", !code);
+  // Code turns answer with the server's own prompt for code; the mode
+  // picker is a Chat thing.
+  $("mode-wrap").classList.toggle("hidden", code);
+  $("new-chat").title = code ? "New code session (Ctrl+N)" : "New chat (Ctrl+N)";
+  promptEl.placeholder = PLACEHOLDERS[state.kind];
+  if (!code) closeFolderMenu();
+}
+
+function showWorkspace() {
+  const button = $("folder-btn");
+  $("folder-label").textContent = state.workspace ? baseName(state.workspace) : "Choose folder";
+  button.title = state.workspace || "Choose the folder this session works in";
+  button.classList.toggle("is-empty", !state.workspace);
+}
+
+/* The user flipped the switch: open that kind's newest session, or start
+ * one. Switching never deletes or changes anything. */
+async function setKind(kind) {
+  if (!state.codeMode || kind === state.kind) return;
+  showKind(kind);
+  state.search = "";
+  $("search").value = "";
+  const newest = state.sessions.find((s) => (s.kind || "chat") === kind);
+  if (newest) await openSession(newest.session_id);
+  else await startNewChat();
+}
+
+for (const button of document.querySelectorAll("#kind-switch button[data-kind]")) {
+  button.addEventListener("click", () => setKind(button.dataset.kind));
+}
+
+/* ── The folder menu ── */
+
+function folderMenuOpen() {
+  return !$("folder-menu").classList.contains("hidden");
+}
+
+function closeFolderMenu() {
+  $("folder-menu").classList.add("hidden");
+  $("folder-btn").setAttribute("aria-expanded", "false");
+}
+
+function folderItem(label, detail, onPick, current) {
+  const item = el("button", "folder-item" + (current ? " is-current" : ""));
+  item.type = "button";
+  item.setAttribute("role", "menuitem");
+  item.append(autoDir(el("span", null, label)));
+  if (detail) item.append(autoDir(el("span", "folder-item-path", detail)));
+  item.addEventListener("click", onPick);
+  return item;
+}
+
+async function useFolder(result) {
+  const menu = $("folder-menu");
+  if (!result) return;                       // the dialog was cancelled
+  if (result.error) {
+    menu.querySelectorAll(".folder-error").forEach((n) => n.remove());
+    menu.prepend(el("div", "folder-error", result.error));
+    menu.classList.remove("hidden");
+    return;
+  }
+  closeFolderMenu();
+  state.workspace = result.workspace;
+  showWorkspace();
+  if (!state.messages.length) renderMessages();
+  await refreshSessions();
+  promptEl.focus();
+}
+
+async function openFolderMenu() {
+  if (state.kind !== "code") return;
+  const menu = $("folder-menu");
+  menu.replaceChildren();
+
+  const recent = (await window.pywebview.api.get_recent_folders()) || [];
+  if (recent.length) {
+    menu.append(el("div", "folder-menu-head", "Recent folders"));
+    for (const folder of recent) {
+      const current = folder.path === state.workspace;
+      menu.append(folderItem(folder.name, folder.path, async () => {
+        await useFolder(await window.pywebview.api.set_workspace(folder.path));
+      }, current));
+    }
+    menu.append(el("div", "folder-menu-sep"));
+  }
+  menu.append(folderItem("Choose a folder…", null, async () => {
+    closeFolderMenu();
+    await useFolder(await window.pywebview.api.choose_folder());
+  }));
+
+  menu.classList.remove("hidden");
+  $("folder-btn").setAttribute("aria-expanded", "true");
+  const first = menu.querySelector(".folder-item");
+  if (first) first.focus();
+}
+
+$("folder-btn").addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (folderMenuOpen()) closeFolderMenu();
+  else openFolderMenu();
+});
+
+document.addEventListener("click", (event) => {
+  if (folderMenuOpen() && !event.target.closest(".folder-wrap")) closeFolderMenu();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && folderMenuOpen()) {
+    closeFolderMenu();
+    $("folder-btn").focus();
+  }
+});
 
 /* ── Attachments ─────────────────────────────────────────── */
 
@@ -1262,7 +1456,7 @@ function flashPlaceholder(message) {
   promptEl.placeholder = message;
   promptEl.focus();
   clearTimeout(placeholderTimer);
-  placeholderTimer = setTimeout(() => { promptEl.placeholder = "Send a message…"; }, 3000);
+  placeholderTimer = setTimeout(() => { promptEl.placeholder = PLACEHOLDERS[state.kind]; }, 3000);
 }
 
 $("attach-btn").addEventListener("click", () => $("file-input").click());
@@ -1577,6 +1771,10 @@ document.addEventListener("keydown", (event) => {
     $("search").focus();
     $("search").select();
   }
+  if (meta && state.codeMode && (event.key === "1" || event.key === "2")) {
+    event.preventDefault();
+    setKind(event.key === "1" ? "chat" : "code");
+  }
 });
 
 /* ── Boot ────────────────────────────────────────────────── */
@@ -1601,7 +1799,12 @@ async function boot() {
   setInterval(tickElapsed, 1000);
 
   try {
+    const features = await window.pywebview.api.get_features();
+    state.codeMode = Boolean(features && features.code_mode);
+    $("kind-switch").classList.toggle("hidden", !state.codeMode);
+
     await refreshSessions();
+    // The newest session of either kind; opening it picks the mode.
     if (state.sessions.length) await openSession(state.sessions[0].session_id);
     else await startNewChat();
   } catch (e) {

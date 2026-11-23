@@ -160,6 +160,31 @@ class StagedFiles:
 # One per process; see StagedFiles.
 STAGED = StagedFiles()
 
+# What a session is for. Chosen when it is created and never changed: a chat
+# that turned into a coding session halfway would have a context window
+# written for the wrong job.
+KINDS = ("chat", "code")
+
+# Folders Code mode has worked in, newest first, beside the transcripts. A
+# dict with no client_id, so _load_all_sessions() never mistakes it for one.
+RECENT_FOLDERS_FILE = "recent_folders.json"
+MAX_RECENT_FOLDERS = 8
+
+
+def clean_folder(path):
+    """An existing absolute folder, normalised -- or None."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    path = path.strip()
+    if not os.path.isabs(path):
+        return None
+    path = os.path.normpath(path)
+    return path if os.path.isdir(path) else None
+
+
+def folder_name(path):
+    return os.path.basename(path.rstrip("\\/")) or path
+
 
 class Api:
     def __init__(
@@ -171,6 +196,8 @@ class Api:
         status_path=None,
         request_timeout=DEFAULT_REQUEST_TIMEOUT,
         log=None,
+        code_mode=False,
+        pick_folder=None,
     ):
         self.requests_dir = requests_dir
         self.responses_dir = responses_dir
@@ -181,6 +208,13 @@ class Api:
         )
         self.request_timeout = request_timeout
         self._log = log or (lambda message: None)
+
+        # Code mode works on folders of THIS machine, so only the desktop
+        # window turns it on. Web mode leaves it off: anyone who can reach the
+        # port would otherwise choose which folder on this PC the model gets.
+        self._code_mode = code_mode is True
+        # Opens the native folder dialog: (start_folder) -> path or None.
+        self._pick_folder = pick_folder
 
         # request_id -> the monotonic time we sent it, so we can time out.
         self._pending = {}
@@ -219,51 +253,139 @@ class Api:
 
     # -- Sessions --
 
+    def _kind(self, session):
+        """A session's kind as this Api treats it. Without Code mode every
+        session is a chat, whatever its file says."""
+        if self._code_mode and session.get("kind") == "code":
+            return "code"
+        return "chat"
+
     def _summarise(self, session):
         messages = session["messages"]
         last = messages[-1] if messages else None
         preview = ""
         if last:
             preview = last.get("text") or plain_text(last.get("blocks", []))
-        return {
+        summary = {
             "session_id": session["session_id"],
             "title": session.get("title", "New Chat"),
             "created_at": session["created_at"],
             "updated_at": session.get("updated_at", session["created_at"]),
             "message_count": len(messages),
             "preview": preview[:90],
+            "kind": self._kind(session),
         }
+        if summary["kind"] == "code":
+            summary["workspace"] = session.get("workspace", "")
+        return summary
 
     def get_sessions(self):
         result = [self._summarise(s) for s in self._sessions.values()]
         result.sort(key=lambda s: s["updated_at"], reverse=True)
         return result
 
-    def new_session(self):
+    def get_features(self):
+        """What this window can do, so the page shows only what works."""
+        return {"code_mode": self._code_mode}
+
+    def new_session(self, kind="chat"):
+        kind = kind if self._code_mode and kind in KINDS else "chat"
         session_id = str(uuid.uuid4())
         now = self._now()
-        self._sessions[session_id] = {
+        session = {
             "session_id": session_id,
             "client_id": self.client_id,
             "created_at": now,
             "updated_at": now,
             "title": "New Chat",
+            "kind": kind,
             "messages": [],
         }
+        if kind == "code":
+            # Starts in the folder used last; the user can change it.
+            recent = self._recent_folders()
+            session["workspace"] = recent[0] if recent else ""
+        self._sessions[session_id] = session
         self._current_session_id = session_id
         self._save_session(session_id)
-        return {"session_id": session_id, "title": "New Chat"}
+        result = {"session_id": session_id, "title": "New Chat", "kind": kind}
+        if kind == "code":
+            result["workspace"] = session["workspace"]
+        return result
 
     def load_session(self, session_id):
         session = self._sessions.get(session_id)
         if not session:
             return None
         self._current_session_id = session_id
-        return {
+        result = {
             "session_id": session["session_id"],
             "title": session.get("title", "New Chat"),
             "messages": session["messages"],
+            "kind": self._kind(session),
         }
+        if result["kind"] == "code":
+            result["workspace"] = session.get("workspace", "")
+        return result
+
+    # -- Code mode: the folder a session works in --
+
+    def _recent_path(self):
+        return os.path.join(self.history_dir, RECENT_FOLDERS_FILE)
+
+    def _recent_folders(self):
+        """Remembered folders that still exist, newest first."""
+        data = read_json(self._recent_path())
+        folders = data.get("folders") if isinstance(data, dict) else None
+        return [p for p in (clean_folder(f) for f in folders or []) if p]
+
+    def _remember_folder(self, path):
+        key = os.path.normcase(path)
+        folders = [path] + [
+            f for f in self._recent_folders() if os.path.normcase(f) != key
+        ]
+        try:
+            atomic_write_json(self._recent_path(), {"folders": folders[:MAX_RECENT_FOLDERS]})
+        except OSError as exc:
+            self._log(f"Could not save the recent folders: {exc}")
+
+    def get_recent_folders(self):
+        if not self._code_mode:
+            return []
+        return [{"path": p, "name": folder_name(p)} for p in self._recent_folders()]
+
+    def set_workspace(self, path):
+        """Point the open Code session at a folder. Returns {"workspace",
+        "name"} or {"error": "..."}."""
+        if not self._code_mode:
+            return {"error": "Code mode is only available in the desktop app."}
+        session = self._sessions.get(self._current_session_id)
+        if not session or self._kind(session) != "code":
+            return {"error": "Only a Code session works in a folder."}
+        folder = clean_folder(path)
+        if folder is None:
+            return {"error": "That folder does not exist any more."}
+
+        session["workspace"] = folder
+        self._save_session(session["session_id"])
+        self._remember_folder(folder)
+        return {"workspace": folder, "name": folder_name(folder)}
+
+    def choose_folder(self):
+        """Ask for a folder with the system dialog, then use it. Returns what
+        set_workspace() does, or None if the dialog was cancelled."""
+        if not self._code_mode or self._pick_folder is None:
+            return {"error": "Code mode is only available in the desktop app."}
+        session = self._sessions.get(self._current_session_id)
+        start = (session or {}).get("workspace") or ""
+        try:
+            chosen = self._pick_folder(start)
+        except Exception as exc:
+            self._log(f"The folder dialog failed: {exc}")
+            return {"error": "The folder dialog could not be opened."}
+        if not chosen:
+            return None
+        return self.set_workspace(chosen)
 
     def rename_session(self, session_id, title):
         session = self._sessions.get(session_id)
@@ -486,6 +608,13 @@ class Api:
             self.new_session()
 
         session_id = self._current_session_id
+        session = self._sessions[session_id]
+        kind = self._kind(session)
+        workspace = session.get("workspace", "") if kind == "code" else ""
+        if kind == "code" and not workspace:
+            # A Code turn always names its folder; the page asks for one first.
+            return None
+
         request_id = str(uuid.uuid4())
         now = self._now()
         files = [
@@ -517,6 +646,13 @@ class Api:
                     # This turn's files, like the prompt: content the user is
                     # sending now, never anything from earlier in the chat.
                     "attachments": files,
+                    # "chat" or "code" -- a name, resolved by the server.
+                    "agent": kind,
+                    # Code only: the folder this turn works in. A path, not a
+                    # name -- the one value on the wire, because the folder
+                    # is on this machine and only this window can choose it.
+                    # The server checks it again; web mode never sends one.
+                    "workspace": workspace,
                     "created_at": now,
                 },
             )
@@ -531,7 +667,6 @@ class Api:
             return None
         self._pending[request_id] = time.monotonic()
 
-        session = self._sessions[session_id]
         message = {
             "role": "user",
             "text": text,

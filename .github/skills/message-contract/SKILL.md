@@ -38,9 +38,26 @@ Written by the app into `queue/requests/{request_id}.json`.
   "attachments": [               // optional; this turn's files, [] when none
     {"name": "notes.py", "size": 1234, "text": "file contents"}
   ],
+  "agent":      "chat | code",   // optional; a NAME, "chat" when missing/unknown
+  "workspace":  "C:\\path",      // optional; code only -- the folder it works in
   "created_at": "ISO-8601 UTC"   // "2024-01-01T00:00:00Z"
 }
 ```
+
+`agent` says what kind of session the turn belongs to. Every session is
+created as one kind and stays it (`Api.new_session(kind)`). `workspace` is
+sent only with `"agent": "code"` and is `""` otherwise. It is the one
+**value** on the wire rather than a name: it names a folder on the machine
+the desktop window runs on, chosen there with the system folder dialog. Three
+things keep that safe:
+
+- Only an `Api(code_mode=True)` sends it, and only `app/main.py`'s desktop
+  window builds one. Web mode's Apis always send `"chat"` and `""`.
+- `choose_folder`, `set_workspace` and `get_recent_folders` are not on
+  `remote_server`'s allowlist.
+- The server must check the path again before acting on it. Until the Code
+  agent exists (HANDOFF Task 20) the server ignores both fields, and a code
+  turn is answered like a chat.
 
 There is no `history` field and there must never be one. See
 [Session model](#session-model).

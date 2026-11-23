@@ -177,6 +177,20 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("the file body", echoed)
         self.assertIn("notes.txt", echoed)
 
+    def test_f_a_code_turn_is_answered(self):
+        # agent/workspace are on the wire from Task 17; the server must answer
+        # them whether or not it acts on them yet.
+        api = Api(
+            self.requests_dir, self.responses_dir, "client-e2e", self.history_dir,
+            status_path=self.status_path, request_timeout=DEADLINE, code_mode=True,
+        )
+        api.new_session("code")
+        api.set_workspace(self.tmpdir)
+        sent = api.send_prompt("look at this project")
+        response = self.wait_for_reply(api)
+        self.assertEqual(response["request_id"], sent["request_id"])
+        self.assertEqual(response["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

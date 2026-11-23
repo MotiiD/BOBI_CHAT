@@ -198,6 +198,65 @@ html, body {
 
 .search-wrap { padding: 0 14px 10px; }
 
+/* ── Chat / Code ──────────────────────────────────────────── */
+
+/* Two halves and a thumb that slides between them. The thumb is one element
+   moved by data-kind, rather than each button painting its own background, so
+   switching reads as one thing moving instead of two things blinking. */
+.kind-switch {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin: 0 14px 12px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.kind-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: 7px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+  transition: transform 180ms ease;
+}
+.kind-switch[data-kind="code"] .kind-thumb { transform: translateX(100%); }
+
+.kind-switch button {
+  position: relative;      /* above the thumb */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-faint);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--speed);
+}
+.kind-switch button:hover { color: var(--text-dim); }
+.kind-switch button[aria-selected="true"] { color: var(--text); }
+.kind-switch button:focus-visible { outline: 2px solid var(--accent); border-radius: 7px; }
+
+.kind-icon, .bar-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 #search {
   width: 100%;
   padding: 7px 10px;
@@ -1074,8 +1133,92 @@ ul.md-list ul.md-list ul.md-list { list-style: square; }
   transition: background var(--speed), color var(--speed);
 }
 .bar-btn:hover { background: var(--bg-raised); color: var(--text); }
-.bar-btn > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bar-icon { font-size: 13px; }
+.bar-btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-btn[aria-expanded="true"] { background: var(--bg-raised); color: var(--text); }
+/* No folder yet: the one thing Code mode needs, so it is in accent ink. */
+.bar-btn.is-empty { color: var(--accent); }
+.bar-caret {
+  flex: 0 0 auto;
+  width: 4px;
+  height: 4px;
+  margin: -3px 2px 0 1px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  opacity: 0.7;
+}
+
+.folder-wrap { position: relative; min-width: 0; display: flex; }
+
+/* Opens upward: the composer sits at the bottom of the window. */
+.folder-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  min-width: 240px;
+  max-width: 360px;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-raised);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+}
+.folder-menu-head {
+  padding: 6px 9px 4px;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.folder-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
+}
+.folder-item:hover, .folder-item:focus-visible { background: var(--bg-input); outline: none; }
+.folder-item.is-current { color: var(--accent); }
+.folder-item-path {
+  font-size: 11px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folder-menu-sep { height: 1px; margin: 4px 2px; background: var(--border); }
+.folder-error {
+  padding: 6px 9px;
+  font-size: 12px;
+  color: var(--error);
+}
+
+/* The empty Code session: what is missing, and the button that fixes it. */
+.empty-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-raised);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.empty-folder:hover { border-color: var(--accent); }
+.empty-folder .bar-icon { color: var(--accent); }
 
 .pending-note {
   padding: 0 8px;

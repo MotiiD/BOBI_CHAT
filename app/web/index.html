@@ -31,6 +31,26 @@
         <button id="new-chat" class="icon-btn" title="New chat (Ctrl+N)">+</button>
       </div>
 
+      <!-- Chat or Code. Desktop window only: hidden until get_features()
+           says this window has Code mode. -->
+      <div id="kind-switch" class="kind-switch hidden" role="tablist" aria-label="Mode">
+        <span class="kind-thumb" aria-hidden="true"></span>
+        <button type="button" role="tab" data-kind="chat" aria-selected="true"
+                title="Chat (Ctrl+1)">
+          <svg class="kind-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/>
+          </svg>
+          Chat
+        </button>
+        <button type="button" role="tab" data-kind="code" aria-selected="false"
+                title="Code: work in a folder on this computer (Ctrl+2)">
+          <svg class="kind-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5M9 3 7 13"/>
+          </svg>
+          Code
+        </button>
+      </div>
+
       <div class="search-wrap">
         <input id="search" type="search" placeholder="Search chats"
                dir="auto" autocomplete="off" spellcheck="false">
@@ -79,11 +99,7 @@
 
            In the box: attach on the left, the field, send on the right.
            Under it: the working folder on the left (Code mode only), the
-           mode and model pickers on the right.
-
-           The folder button is in the markup now and hidden until Code mode
-           exists (HANDOFF Task 17); a control that does nothing is worse
-           than none. -->
+           mode and model pickers on the right. -->
       <form id="composer" class="composer" autocomplete="off">
         <div class="composer-box">
           <!-- Files waiting to go with the next message. -->
@@ -106,15 +122,22 @@
 
         <div class="composer-bar">
           <div class="composer-bar-start">
-            <button id="folder-btn" class="bar-btn hidden" type="button"
-                    title="The folder Code mode works in">
-              <span class="bar-icon" aria-hidden="true">▭</span>
-              <span id="folder-label">Choose folder</span>
-            </button>
+            <div class="folder-wrap">
+              <button id="folder-btn" class="bar-btn hidden" type="button"
+                      aria-haspopup="menu" aria-expanded="false"
+                      title="The folder Code mode works in">
+                <svg class="bar-icon" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M1.5 4.5v8h13v-6.5h-6.5l-1.5-1.5z"/>
+                </svg>
+                <span id="folder-label">Choose folder</span>
+                <span class="bar-caret" aria-hidden="true"></span>
+              </button>
+              <div id="folder-menu" class="folder-menu hidden" role="menu"></div>
+            </div>
             <span id="pending-note" class="pending-note"></span>
           </div>
           <div class="composer-bar-end">
-            <label class="bar-select" title="Which system prompt to answer with">
+            <label id="mode-wrap" class="bar-select" title="Which system prompt to answer with">
               <select id="mode-select" aria-label="Mode"></select>
             </label>
             <label class="bar-select bar-select-model" title="Which model to send this to">

@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–16 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–17 done)*
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -613,11 +613,46 @@ the attachment / `TestBodyLimit` / `TestUploadPressure` tests in
 `test_remote_server.py`, and `test_e_an_attached_file_reaches_the_model` in
 `test_end_to_end.py`. Suite: **429 run, OK (19 skipped)**.
 
-### Task 17 — Chat/Code toggle + folder chooser (local only)  *(next)*
+### Task 17 — Chat/Code toggle + folder chooser (local only) ✅ Done
 Slider in the topbar; each session has a fixed kind; sidebar filtered by kind;
 folder via `FileDialog.FOLDER`, recent folders remembered.
 
-### Task 18 — Tool calls in both LLM clients
+As built:
+- **App** (`app/api.py`):
+  - `Api(code_mode=False, pick_folder=None)`. Only `main._open_chat_window`
+    passes `code_mode=True` and a picker; web mode's Apis never get either.
+  - Sessions carry `kind` (`"chat"` / `"code"`, fixed at `new_session(kind)`;
+    a missing kind means chat) and, for code, `workspace`. A new Code session
+    starts in the most recent folder.
+  - `get_features()`, `get_recent_folders()`, `set_workspace(path)` (must be an
+    existing absolute folder; Code sessions only) and `choose_folder()` (the
+    system dialog through `pick_folder`).
+  - Recent folders (8, newest first, ones that no longer exist dropped) are in
+    `history/recent_folders.json`.
+- **Wire:** `agent` + `workspace` on every request (message-contract skill). A
+  Code turn without a folder is refused before anything is written. The
+  server ignores both fields until Task 20.
+- **Web:** `get_features` is allowlisted and answers `code_mode: false`; the
+  three folder methods are not allowlisted, so they return 404.
+- **UI:**
+  - `#kind-switch` is a slider under the logo (Ctrl+1 / Ctrl+2), hidden unless
+    `code_mode` is on. The sidebar lists only the current kind.
+  - Opening a session switches the window to its kind, and boot opens the
+    newest session of either kind.
+  - In Code: `#folder-btn` (accent-coloured when empty) opens `#folder-menu`
+    (recent folders + "Choose a folder…"), the mode picker is hidden, and the
+    empty state has a "Choose a folder to work in" button.
+  - Sending a Code turn without a folder opens the menu instead.
+- Checked in a browser with a fake bridge (code_mode on): switching, folder
+  menu, picking from recent, a new session with no folder, send blocked;
+  dark and light themes.
+
+**Done:** `tests/test_code_mode.py` (28), the code-mode tests in
+`test_remote_server.py` (2) and `test_modes.py` (1), and
+`test_f_a_code_turn_is_answered` in `test_end_to_end.py`. Suite: **461 run,
+OK (19 skipped)**.
+
+### Task 18 — Tool calls in both LLM clients  *(next)*
 `complete_with_tools(messages, tools, model)` on `LLMClient` and
 `OpenAIClient`, returning `{text, tool_calls}`.
 

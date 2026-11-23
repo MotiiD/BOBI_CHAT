@@ -235,6 +235,16 @@ def run_app_mode(config, web_dir):
 def _open_chat_window(config, web_dir):
     """Create the chat window. Shown once webview.start() runs, or at once if
     it is already running (the launcher's case)."""
+    window = {}
+
+    def pick_folder(start):
+        # Called from the page's thread; pywebview runs the dialog on the GUI
+        # thread itself and waits for it.
+        dialogs = getattr(webview, "FileDialog", None)
+        folder_type = getattr(dialogs, "FOLDER", None) or webview.FOLDER_DIALOG
+        chosen = window["handle"].create_file_dialog(folder_type, directory=start or "")
+        return chosen[0] if chosen else None
+
     api = Api(
         config["requests_dir"],
         config["responses_dir"],
@@ -242,9 +252,13 @@ def _open_chat_window(config, web_dir):
         config["history_dir"],
         request_timeout=config["request_timeout_seconds"],
         log=log_line,
+        # The desktop window is the only place Code mode exists: its folders
+        # are this machine's, chosen by whoever is sitting at it.
+        code_mode=True,
+        pick_folder=pick_folder,
     )
 
-    return webview.create_window(
+    window["handle"] = webview.create_window(
         "BOBI",
         url=os.path.join(web_dir, "index.html"),
         js_api=api,
@@ -257,6 +271,7 @@ def _open_chat_window(config, web_dir):
         # text in it -- there is no CSS or JS involved, this is the one flag.
         text_select=True,
     )
+    return window["handle"]
 
 
 def _start_web_in_background(config, web_dir):
