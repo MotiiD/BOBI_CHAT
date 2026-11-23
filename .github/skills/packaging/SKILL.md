@@ -3,39 +3,51 @@
 ## When to load
 
 Any task that touches building, distributing, or debugging a PyInstaller
-build of `app/` or `server/`, or that edits `.vscode/tasks.json`.
+build of `app/` or `server/`, the installer, `packaging/`, or
+`.vscode/tasks.json`.
 
 ---
 
-## The two builds
+## The three builds
+
+All three are `packaging/build.py`, and each is a VS Code task in
+`.vscode/tasks.json`. Run the tasks rather than retyping the commands; the
+script already avoids every gotcha below.
+
+| Task | Command | Output |
+|---|---|---|
+| `PyInstaller: Build App` / `Build Server` / `Build All` | `py -3.14 packaging/build.py onefile [app\|server\|all]` | `dist/app/BOBI.exe`, `dist/server/BOBI-SERVER.exe`, each with a copy of its source `config.json` |
+| `PyInstaller: Build Folder` | `py -3.14 packaging/build.py folder` | `dist/BOBI/{app,server,queue,history}` -- runnable as is |
+| `Installer: Build BOBI-Setup.exe` | `py -3.14 packaging/build.py installer` | The folder build, then `dist/installer/BOBI-Setup.exe` via NSIS (`packaging/installer.nsi`) |
+
+The PyInstaller flags it uses, for reference:
 
 ```bash
-python -m PyInstaller --name BOBI --onefile --windowed \
-  --icon "<absolute-path-to-repo>/pic/logo-rounded.ico" \
-  --paths app --paths contract \
-  --add-data "<absolute-path-to-repo>/app/web;web" \
-  --distpath dist/app --workpath build/app --specpath build/app \
-  app/main.py
-
-python -m PyInstaller --name BOBI-SERVER --onefile --console \
-  --icon "<absolute-path-to-repo>/pic/logo-rounded.ico" \
+--name BOBI --windowed --icon <abs>/pic/logo-rounded.ico \
+  --paths app --paths contract --add-data "<abs>/app/web;web" app/main.py
+--name BOBI-SERVER --console --icon <abs>/pic/logo-rounded.ico \
   --exclude-module openai --exclude-module httpx2 \
-  --paths server --paths contract \
-  --distpath dist/server --workpath build/server --specpath build/server \
-  server/main.py
+  --paths server --paths contract server/main.py
 ```
 
-Both are wired up as VS Code tasks in `.vscode/tasks.json`
-(`PyInstaller: Build App` / `Build Server` / `Build All`). Prefer running
-those over retyping the command -- they already avoid every gotcha below.
+plus `--onefile` or `--onedir`, and `--distpath/--workpath/--specpath` under
+`build/onefile/` or `build/onedir/`.
 
-After each build, **copy the matching config in by hand** — it is
-deliberately not part of either command:
+**Configs.** The one-file builds copy the developer's own `app/config.json` /
+`server/config.json` beside the exe, as they always did. The folder build and
+the installer ship cleaned copies (`clean_config()`): `client_id` is emptied
+(each install generates its own on first run, so two installs never share
+one) and `llm.api_key` is emptied (the key comes from the environment
+variable `llm.api_key_env`).
 
-```bash
-cp app/config.json dist/app/config.json
-cp server/config.json dist/server/config.json
-```
+**The installer** (NSIS 3, `makensis.exe` from `Program Files (x86)\NSIS`)
+installs per user to `%LOCALAPPDATA%\Programs\BOBI` with
+`RequestExecutionLevel user`. That is required, not a preference: BOBI writes
+beside itself (`config.json` gets its `client_id`, and `queue\` and
+`history\` are written constantly), and Program Files is read-only for a
+normal user. On upgrade, program files are replaced, an existing
+`config.json` is left alone, and `history\` is never touched. The uninstaller
+asks before deleting chats; a silent uninstall (`/S`) keeps them.
 
 ---
 
@@ -46,17 +58,16 @@ cp server/config.json dist/server/config.json
 If it were, PyInstaller would freeze a snapshot of it into the archive.
 `config.json` has to stay a real, separately-editable file the user can
 change, and it has to persist a generated `client_id` between runs (`app/`)
-or survive edits without a rebuild (`server/`). Copy it in after the build,
-every time — a stale copy left over from a previous build is a common way to
-"fix" a config change and have it silently not apply.
+or survive edits without a rebuild (`server/`). `build.py` copies it in after
+every build (cleaned, for the folder build and the installer).
 
 ### 2. Each exe needs its **own folder**
 
 Both `app/main.py` and `server/main.py` look for a file literally named
 `config.json` next to themselves. Two exes in the same folder means the
 second build's config silently overwrites the first's. `dist/app/` and
-`dist/server/` exist as separate folders for exactly this reason — do not
-collapse them into one `dist/`.
+`dist/server/` (one-file), and `dist/BOBI/app/` and `dist/BOBI/server/`
+(folder), exist as separate folders for exactly this reason.
 
 ### 3. `--paths` for both the entry script's own directory *and* `contract/`
 
@@ -99,23 +110,28 @@ two different "here"s:
   recreated on every launch** — used only for the read-only `web/` assets,
   never for anything that needs to persist.
 
-In a `--onedir` build these two happen to be the same folder (nothing is
-extracted to a temp dir), which is exactly the kind of coincidence that lets
-a bug hide until someone switches build modes. Keep the two helpers separate
-regardless of which mode is currently in use.
+In a `--onedir` build (the folder build) `_MEIPASS` is the `_internal\`
+folder beside the exe -- PyInstaller 6's default `--contents-directory` --
+and `web\` lives there. That is correct as long as `_bundle_dir()` keeps
+reading `_MEIPASS` and never assumes "next to the exe". Keep the two helpers
+separate regardless of which mode is in use.
 
 `server/main.py` only ever deals with `config.json`, so it has just the one
 helper (`_base_dir()`, same logic as `_exe_dir()`).
 
-### 6. Deployment depth: the built folder must sit where `app/`/`server/` sit now
+### 6. Deployment depth: `app/` and `server/` sit beside `queue/` and `history/`
 
 `config.json`'s paths (`../queue/requests`, `../history`, etc.) are relative
-to wherever it's placed. `dist/app/` and `dist/server/` are two levels under
-the repo root; placed there as-is, `../queue` resolves to `dist/queue`, which
-does not exist. Whoever deploys the built exe needs to move `dist/app/` (or
-`dist/server/`) so it sits as a **sibling of `queue/` and `history/`** — the
-same depth `app/` and `server/` occupy in the source tree — or edit the
-copied `config.json`'s paths to match wherever it actually ends up.
+to wherever it's placed. The folder build and the installer lay this out
+themselves (`dist/BOBI/{app,server,queue,history}`). The one-file builds do
+not: `dist/app/` placed as-is resolves `../queue` to `dist/queue`, so
+whoever deploys a one-file exe must put it in an `app\` (or `server\`)
+folder that is a **sibling of `queue/` and `history/`**, or edit the copied
+`config.json`'s paths.
+
+The launcher finds the server the same way: a frozen `BOBI.exe` starts
+`..\server\BOBI-SERVER.exe` (`launcher.server_command`), unless
+`llm_server.path` says otherwise.
 
 ### 7. `--icon` wants a `.ico`, and 256 is the ceiling
 
@@ -136,7 +152,7 @@ ICO's own image bytes inside the built exe:
 
 ```python
 ico = open("pic/logo-rounded.ico", "rb").read()
-exe = open("dist/app/BOBI.exe", "rb").read()
+exe = open("dist/BOBI/app/BOBI.exe", "rb").read()   # or dist/app/BOBI.exe
 print(ico[-14597:][:100] in exe)      # the 256px entry's first bytes
 ```
 
@@ -147,15 +163,13 @@ The Win32 `EnumResourceNamesW` route is the "proper" check and crashes CPython
 
 | | `--onefile` | `--onedir` |
 |---|---|---|
-| Output | One `.exe` | A folder (`.exe` + DLLs + data) |
-| Startup | Self-extracts to a temp dir on **every** launch — visibly slower, briefly shows two processes (a launcher stub, then the real one) | Instant — nothing to extract |
-| Use when | Handing someone a single file matters more than startup time | Speed matters more, or you're iterating on a build |
+| Output | One `.exe` | A folder (`.exe` + `_internal\`) |
+| Startup | Self-extracts to a temp dir on **every** launch -- visibly slower, and **two processes** (a bootloader, then the real program as its child; see #11) | Instant -- nothing to extract, one process |
+| Defender | Flagged most often (#13) | Seldom |
+| Use when | Handing someone a single file matters more than anything else | Normally -- it is what the installer ships |
 
-Both are used here (`--onefile` for both current builds), but if a future
-change trades one for the other, re-check gotcha #5 — `--onedir` built with
-the default `--contents-directory` puts data files in an `_internal/`
-subfolder rather than next to the exe, which changes what `_bundle_dir()`
-needs to return.
+Both are built here: the one-file tasks, and the folder build (which the
+installer wraps).
 
 ### 9. A `pip install openai` on the build machine adds ~32 MB to the server exe
 
@@ -171,8 +185,8 @@ whether or not anything in the config would ever reach it.
 Measured on this repo: **8.4 MB without `openai` installed on the build
 machine, 39.6 MB with it** — a real, non-obvious 4-5x jump depending purely on
 what some earlier `pip install` left lying around in that Python environment,
-not on anything in `server/config.json`. The build command's own
-`.vscode/tasks.json` "PyInstaller: Build Server" task carries the fix:
+not on anything in `server/config.json`. `packaging/build.py`'s
+`build_server()` carries the fix for every build:
 
 ```
 --exclude-module openai --exclude-module httpx2
@@ -192,10 +206,54 @@ If more than one Python install exists on a machine, `pip install <pkg>`
 and `pyinstaller` on `PATH` can silently resolve to *different* interpreters
 — a package installed for one is invisible to the other, and the build
 succeeds anyway (PyInstaller just omits what it can't find, again only as a
-warning). If a frozen exe raises `ModuleNotFoundError` for something you know
-is installed, run the build via `python -m PyInstaller ...` rather than the
-bare `pyinstaller` command — that guarantees the same interpreter that has
-your packages is the one doing the freezing.
+warning). The build machine has three: 3.15 is `python` on PATH and has
+**neither PyInstaller nor pywebview**; 3.14 has both. That is why every task
+runs `py -3.14 packaging/build.py`, and `build.py` refuses to start
+(`check_tools()`) in a Python that is missing either.
+
+### 11. A one-file exe is two processes -- stop the tree, not the process
+
+A `--onefile` BOBI-SERVER.exe is a bootloader whose **child** is the real
+server: the heartbeat carries the child's pid, and ending the bootloader
+alone leaves the child serving the queue. Found by packaging -- closing BOBI
+"stopped" the server it had started and the server kept running.
+`launcher.LlmServer.stop()` therefore lists the process's descendants first,
+then `taskkill /F /T`, and clears the heartbeat if any of those pids wrote it
+(`test_stop_ends_the_whole_tree_and_clears_the_childs_heartbeat`).
+
+### 12. The regex search needs `freeze_support()`
+
+Code mode's regex search runs in a `multiprocessing` "spawn" child so a
+catastrophic pattern can be killed (`server/tools.py`). Frozen, that child is
+`BOBI-SERVER.exe` started again; `multiprocessing.freeze_support()` at the top
+of `server/main.py`'s `__main__` block is what makes it run the search
+instead of a second server. Verified in both build kinds: a backtracking
+pattern was stopped after 10 s and the turn carried on.
+
+### 13. Windows Defender and `Bearfoos.B!ml`
+
+Defender's machine-learning check quarantined a freshly built, unsigned
+one-file `BOBI.exe` as `Trojan:Win32/Bearfoos.B!ml` (the build before it, of
+nearly the same code, passed). It is a false positive on the one-file
+format: a bootloader that unpacks a compressed program into Temp and runs it
+looks like a dropper. The folder build was not flagged.
+
+- Prefer the folder build or the installer.
+- For other people's machines, **sign** both exes and `BOBI-Setup.exe`
+  (`signtool`, with a certificate from IT, a commercial one, or Microsoft
+  Trusted Signing). Nothing else reliably prevents it.
+- A quarantined build: check `Get-MpThreatDetection`, then report it at
+  microsoft.com/wdsi/filesubmission. Do not weaken Defender to get a build
+  through.
+
+### 14. NSIS installs per user, and never overwrites a config
+
+`installer.nsi` installs to `%LOCALAPPDATA%\Programs\BOBI` with
+`RequestExecutionLevel user`: BOBI writes beside itself, and Program Files is
+read-only for a normal user. Each `config.json` is installed with
+`SetOverwrite off`, so an upgrade keeps the user's `client_id`, model and
+settings; `history\` is never in the payload. Test an installer with `/S
+/D=<temp folder>` rather than installing over a real copy.
 
 ---
 
@@ -208,8 +266,13 @@ your packages is the one doing the freezing.
   for the windowed app specifically, a native `MessageBoxW` (see
   `_fatal()` in `app/main.py`). If a built exe seems to do nothing at all,
   check `app.log` next to it before assuming the build itself is broken.
-- Check `build/<name>/warn-<name>.txt` after any build for
+- Check `build/onefile/<app|server>/<name>/warn-<name>.txt` (or
+  `build/onedir/...`) after any build for
   `missing module named ...` lines — most are genuinely optional
   (platform-specific stdlib branches never hit on Windows), but one naming a
   file that actually exists in this repo (`api`, `queue_io`, `context_store`,
-  ...) means gotcha #3.
+  `agent`, `tools`, ...) means gotcha #3. The two `pycparser.lextab` /
+  `yacctab` hidden-import warnings in the app build are pywebview's, and
+  harmless.
+- A build that finished but whose exe "disappeared" was probably quarantined:
+  `Get-MpThreatDetection` (#13).

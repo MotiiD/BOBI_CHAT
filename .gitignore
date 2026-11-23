@@ -16,11 +16,15 @@
 app.log
 server.log
 
-# PyInstaller build output. Rebuild with the "PyInstaller: Build App/Server"
-# VS Code tasks, or see .github/skills/packaging/SKILL.md.
+# PyInstaller build output. Rebuild with the VS Code build tasks (one-file,
+# folder, installer), or see .github/skills/packaging/SKILL.md.
 /dist/
 /build/
 *.spec
+
+# A VS Code multi-root workspace is one person's setup (it can name folders
+# outside this repo), not part of the project.
+*.code-workspace
 
 # Python
 __pycache__/

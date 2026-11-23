@@ -13,7 +13,7 @@ states what "done" means and how to prove it.
 ## 0. Orientation — do this first, it is 15 minutes
 
 ```
-python -m unittest discover -s tests      # 297 tests, must be green before you touch anything
+python -m unittest discover -s tests      # 640 tests (30 skipped), must be green before you touch anything
 python server/main.py                     # terminal 1
 python app/main.py                        # terminal 2  (needs: pip install pywebview)
 ```
@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–21 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling ✅ Done (Tasks 14–22)
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -836,8 +836,44 @@ clean runs).
 
 Suite: **638 run, OK (30 skipped)**.
 
-### Task 22 — Docs, skills, packaging  *(next)*
+### Task 22 — Docs, skills, packaging ✅ Done
 README, skills, test count.
+
+As built:
+- **Three builds** in `packaging/build.py`, each a VS Code task:
+  - `onefile [app|server|all]` — the original two tasks and Build All,
+    same outputs.
+  - `folder` → `dist/BOBI/{app,server,queue,history}`.
+  - `installer` → `dist/installer/BOBI-Setup.exe` via NSIS
+    (`packaging/installer.nsi`: per user, no admin, keeps `config.json` and
+    `history\` on upgrade, asks before deleting chats).
+
+  The tasks run `py -3.14`: the PATH `python` (3.15) has neither
+  PyInstaller nor pywebview. The folder build and installer ship cleaned
+  configs (no `client_id`, no API key).
+- **Found by packaging, fixed:** closing BOBI left a packaged server running.
+  A one-file `BOBI-SERVER.exe` is a bootloader plus a child, and only the
+  bootloader was stopped. `LlmServer.stop()` now stops the whole tree and
+  clears the heartbeat if any of those pids wrote it (2 tests).
+- **Verified:**
+  - On packaged builds: launcher → server auto-started → a Code turn
+    (catastrophic regex stopped in its child process, so `freeze_support`
+    works frozen) → approval → file written → close with nothing left
+    running. Both kinds: one-file (13:10) and folder (13:33).
+  - Installer: a silent install to a temp folder gave the right layout, both
+    shortcuts and the uninstall entry. Not checked: an upgrade over an
+    existing install, run by hand.
+  - Icons embedded.
+- **Windows Defender** quarantined a rebuilt **one-file** `BOBI.exe` as
+  `Trojan:Win32/Bearfoos.B!ml`, a false positive on the self-extracting
+  format. Folder build and installer were not flagged. Documented in the
+  README ("Windows Defender") and the packaging skill (gotchas 11–14:
+  two-process one-file exe, `freeze_support`, Defender, NSIS).
+- Docs: README (Packaging, the test table, project structure), the packaging
+  skill (three builds, gotchas 1, 2, 5, 6, 8–14), test counts here and in
+  `.github/copilot-instructions.md`.
+
+**Done:** `tests/test_launcher.py` (+2). Suite: **640 run, OK (30 skipped)**.
 
 **Out of scope for v2:** images/PDF, Code mode over the web, streaming,
 git integration, "always allow" per tool.
@@ -855,11 +891,12 @@ git integration, "always allow" per tool.
 - [x] Task 11 — transport and heartbeat robustness.
 - [x] Task 12 — transport marker replaces both failed inferences; profiles reverted out of app mode.
 - [x] Task 13 — `OpenAIClient`, opt-in via `llm.use_openai_api`, same retry/error contract as `LLMClient`.
+- [x] Tasks 14–22 (v2) — launcher, composer, attachments, Chat/Code, tool calls, confined tools, agent loop with approvals, their UI, and the three builds.
 - [ ] Task 2 — real tokenizer.
 - [ ] Task 3 — real summarization on eviction.
 - [ ] Task 5 — cap prompt length.
 - [ ] Task 7 — sweep responses for dead clients *(optional)*.
-- [x] `python -m unittest discover -s tests` green (297 tests).
+- [x] `python -m unittest discover -s tests` green (640 tests, 30 skipped).
 - [x] Web mode driven for real: two profiles, separate histories, separate
       `client_id`s in the queue, neither seeing the other's chats.
 - [x] Two terminals, real model, a multi-turn conversation that demonstrably
@@ -901,6 +938,7 @@ git integration, "always allow" per tool.
 | How the queue is safe | `.github/skills/folder-queue/SKILL.md` |
 | How to wire the LLM, the model/mode picker | `.github/skills/llm-api/SKILL.md` |
 | What a block is, how it renders, inline spans | `.github/skills/design-directives/SKILL.md` |
-| Building the executables, and why each flag is there | `.github/skills/packaging/SKILL.md` |
+| Building the executables and the installer, and why each flag is there | `.github/skills/packaging/SKILL.md`, `packaging/build.py` |
+| Code mode: the tools, the loop, Allow/Deny on the wire | `server/tools.py` and `server/agent.py` docstrings; message-contract skill, "Resuming a Code turn" |
 | Why the context is bounded the way it is | `README.md`, "Compaction budgets tokens" |
 | The original plan and phases | `PROJECT-PLAN.md` |

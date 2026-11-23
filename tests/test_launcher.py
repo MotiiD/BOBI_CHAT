@@ -91,12 +91,23 @@ class LauncherTestCase(unittest.TestCase):
             old = time.time() - age_mtime
             os.utime(self.status_path, (old, old))
 
-    def make_server(self, popen=None, command=None):
+    def make_server(self, popen=None, command=None, children=()):
+        self.ran = []
+
+        def run(args, **kwargs):
+            self.ran.append(args)
+
+            class Done:
+                stdout = "\n".join(f"{c} {p}" for c, p in children)
+
+            return Done()
+
         return LlmServer(
             self.status_path,
             command or [sys.executable, self.script],
             popen=popen or FakePopen(),
             sleep=lambda seconds: None,
+            run=run,
         )
 
 
@@ -242,6 +253,41 @@ class TestLlmServer(LauncherTestCase):
         server.ensure_running()
         self.assertFalse(server.stop())
         self.assertTrue(os.path.exists(self.status_path))
+
+    @unittest.skipUnless(sys.platform == "win32", "process trees are stopped with taskkill on Windows")
+    def test_stop_ends_the_whole_tree_and_clears_the_childs_heartbeat(self):
+        # Found by packaging: BOBI-SERVER.exe (--onefile) is a bootloader whose
+        # CHILD is the real server. Ending only the bootloader left the child
+        # running -- and the heartbeat carries the child's pid, not ours.
+        popen = FakePopen()
+        server = self.make_server(popen)
+        server.ensure_running()
+        child = popen.process.pid + 1000
+        server._run = self._fake_run(children=[(child, popen.process.pid), (child + 1, child)])
+        self.write_heartbeat(pid=child)
+
+        self.assertTrue(server.stop())
+        self.assertIn(["taskkill", "/F", "/T", "/PID", str(popen.process.pid)], self.ran)
+        self.assertFalse(os.path.exists(self.status_path))
+
+    def test_a_stranger_in_the_heartbeat_is_left_alone(self):
+        popen = FakePopen()
+        server = self.make_server(popen)
+        server.ensure_running()
+        self.write_heartbeat(pid=999999)
+        server.stop()
+        self.assertTrue(os.path.exists(self.status_path))
+
+    def _fake_run(self, children):
+        def run(args, **kwargs):
+            self.ran.append(args)
+
+            class Done:
+                stdout = "\n".join(f"{c} {p}" for c, p in children)
+
+            return Done()
+
+        return run
 
 
 class TestChoice(LauncherTestCase):

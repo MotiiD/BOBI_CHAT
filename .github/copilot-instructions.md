@@ -83,7 +83,7 @@ Load the matching skill before working in that area:
 - **llm-api** — the two adapter methods to fill in, retry rules, error kinds,
   the model/mode picker
 - **design-directives** — block types, how they render, inline `spans`
-- **packaging** — building the two PyInstaller executables, and the gotchas
+- **packaging** — the three builds (one-file, folder, NSIS installer), and the gotchas
   that cost real time the first time around
 - **planning** — before any multi-file or cross-half change: which half,
   which standing rules, which test proves it, what "done" means
@@ -94,5 +94,6 @@ Load the matching skill before working in that area:
 python -m unittest discover -s tests
 ```
 
-124 tests, no network required. `tests/test_end_to_end.py` starts the real
-server process against a temporary queue — if it passes, a fresh clone works.
+640 tests (30 skipped without `openai`), no network required.
+`tests/test_end_to_end.py` starts the real server process against a temporary
+queue — if it passes, a fresh clone works.

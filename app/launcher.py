@@ -151,11 +151,13 @@ class LlmServer:
         sleep=time.sleep,
         show_console=False,
         log=None,
+        run=subprocess.run,
     ):
         self.status_path = status_path
         self.command = command
         self._popen = popen
         self._sleep = sleep
+        self._run = run
         self._show_console = show_console
         self._log = log or (lambda message: None)
         self._proc = None
@@ -219,11 +221,43 @@ class LlmServer:
         return {"ok": True, "started": True}
 
     def stop(self):
-        """Stop the server, but only if this process started it."""
+        """Stop the server, but only if this process started it.
+
+        The whole process tree, not just the process Popen returned: a
+        PyInstaller --onefile BOBI-SERVER.exe is a small bootloader that
+        unpacks and runs the real server as its CHILD. Ending the bootloader
+        alone leaves that child serving the queue, heartbeat and all, after
+        BOBI has said it stopped it.
+        """
         if not self.started_by_us():
             return False
         proc = self._proc
         self._proc = None
+        tree = {proc.pid} | set(self._children(proc.pid))
+        self._kill_tree(proc)
+
+        # A killed server never reaches its own cleanup, so the heartbeat it
+        # left would read as "online" for another fifteen seconds. Remove it
+        # -- but only if one of the processes just stopped wrote it.
+        data = read_json(self.status_path)
+        if data and data.get("pid") in tree:
+            try:
+                os.remove(self.status_path)
+            except OSError:
+                pass
+        self._log("Stopped the LLM server this app started.")
+        return True
+
+    def _kill_tree(self, proc):
+        if sys.platform == "win32":
+            try:
+                self._run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW, timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
             proc.terminate()
             proc.wait(timeout=5)
@@ -233,17 +267,33 @@ class LlmServer:
             except OSError:
                 pass
 
-        # A terminated server never reaches its own cleanup, so the heartbeat
-        # it left would read as "online" for another fifteen seconds. Remove
-        # it -- but only if it is the one that server wrote.
-        data = read_json(self.status_path)
-        if data and data.get("pid") == proc.pid:
-            try:
-                os.remove(self.status_path)
-            except OSError:
-                pass
-        self._log("Stopped the LLM server this app started.")
-        return True
+    def _children(self, pid):
+        """The pids of `pid`'s descendants, read before anything is stopped
+        (afterwards there is nothing left to ask). Windows only; elsewhere
+        the server is a plain process."""
+        if sys.platform != "win32":
+            return []
+        try:
+            out = self._run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"],
+                capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=15,
+            ).stdout
+        except (OSError, subprocess.SubprocessError, AttributeError):
+            return []
+        parents = {}
+        for line in (out or "").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                parents[int(parts[0])] = int(parts[1])
+        found, frontier = [], [pid]
+        while frontier:
+            current = frontier.pop()
+            for child, parent in parents.items():
+                if parent == current and child not in found and child != pid:
+                    found.append(child)
+                    frontier.append(child)
+        return found
 
 
 class LauncherApi:

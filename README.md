@@ -424,7 +424,9 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-274 tests, standard library only, no network access required.
+640 tests (30 skipped where `openai` is not installed, plus a few
+POSIX-only cases on Windows), standard library only, no network access
+required.
 
 | File | Covers |
 |---|---|
@@ -436,7 +438,12 @@ python -m unittest discover -s tests -v
 | `test_app_features.py` | Server status (including the grace window that keeps one late heartbeat from reading as an outage), rename, delete, retry, editing an earlier question (including that a queue failure leaves the conversation intact and that a late answer to the replaced turn is discarded), client-side request expiry, and answers that arrive while the app is closed |
 | `test_remote_server.py` | Web mode as a server: static files, path-escape refusal, the method allowlist, profile routing and isolation, and that a body of arbitrary bytes is a clean 400 rather than a dropped connection |
 | `test_profiles.py` | The profile registry: creation rules, persistence, a corrupt index, and one `Api` (with its own history and `client_id`) per profile |
-| `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge |
+| `test_end_to_end.py` | Starts the real `server/main.py` process against a temporary queue and drives it through the app's own bridge -- a chat turn, an attached file, and a whole Code turn (a scripted model over HTTP, a pause for Allow, the file written) |
+| `test_launcher.py` | The startup window's logic: heartbeat freshness, finding and starting the LLM server, stopping only the one it started (whole process tree), the remembered choice |
+| `test_attachments.py` | Attaching files: what counts as text, size and count limits, the shared staging budget, what the request and the transcript carry, Retry/Edit/Delete |
+| `test_code_mode.py` | Chat/Code sessions, the folder a Code session works in, recent folders, Allow/Deny from the app |
+| `test_tools.py` | The Code tools and their confinement to the folder -- every security-review finding is a test here |
+| `test_agent.py` | The Code agent loop: steps, pausing for approval, resuming, denial, the step limit, failures |
 
 `test_end_to_end.py` is the one that catches what unit tests structurally
 cannot: a config key read but never written, an import that only resolves from
@@ -445,32 +452,52 @@ works.
 
 ## Packaging
 
-Both halves build into standalone Windows executables with PyInstaller —
-either via VS Code (`Terminal → Run Task → PyInstaller: Build App` / `Build
-Server` / `Build All`), or by hand:
+Three kinds of Windows build, all from `packaging/build.py` and all available
+as VS Code tasks (`Terminal → Run Task`):
 
-```bash
-pip install pywebview pyinstaller
-python -m PyInstaller --name BOBI --onefile --windowed --icon "<absolute-path>/pic/logo-rounded.ico" --paths app --paths contract --add-data "<absolute-path>/app/web;web" --distpath dist/app --workpath build/app --specpath build/app app/main.py
-cp app/config.json dist/app/config.json
+| Task | Command | Output | Use it for |
+|---|---|---|---|
+| `PyInstaller: Build App` / `Build Server` / `Build All` | `py -3.14 packaging/build.py onefile [app\|server\|all]` | `dist/app/BOBI.exe`, `dist/server/BOBI-SERVER.exe` + their `config.json` | One file each. Slower to start, and the build most often flagged by Windows Defender (below) |
+| `PyInstaller: Build Folder` | `py -3.14 packaging/build.py folder` | `dist/BOBI/` -- `app/`, `server/`, `queue/`, `history/` | **Recommended.** Ready to run: copy the folder anywhere, start `app\BOBI.exe` |
+| `Installer: Build BOBI-Setup.exe` | `py -3.14 packaging/build.py installer` | `dist/installer/BOBI-Setup.exe` | Giving BOBI to someone: installs the folder build per user (no admin), with Start menu / desktop shortcuts and an uninstaller |
 
-python -m PyInstaller --name BOBI-SERVER --onefile --console --icon "<absolute-path>/pic/logo-rounded.ico" --exclude-module openai --exclude-module httpx2 --paths server --paths contract --distpath dist/server --workpath build/server --specpath build/server server/main.py
-cp server/config.json dist/server/config.json
-```
+Build with the Python that has **PyInstaller and pywebview** (`py -3.14` on
+the machine this was built on; `build.py` says so if they are missing). The
+installer also needs [NSIS](https://nsis.sourceforge.io) (`makensis.exe`).
 
-`config.json` is copied in by hand on purpose — it stays a real, editable
-file next to the `.exe` rather than a snapshot frozen into the archive, which
-matters because `app/config.json` persists a generated `client_id` between
-runs. Each build lands in its own folder (`dist/app/`, `dist/server/`)
-because both look for a file literally named `config.json` beside themselves;
-sharing a folder means the second build's config silently overwrites the
-first's.
+- **The folder build and the installer ship clean configs**: no `client_id`
+  (each install makes its own on first run) and no API key (set the
+  environment variable named by `llm.api_key_env`, `LLM_API_KEY` by default).
+  The one-file tasks copy your own `config.json` files, as they always did.
+- **The installer keeps what is yours on an upgrade**: program files are
+  replaced, an existing `config.json` is not, `history\` is never touched, and
+  uninstalling asks before deleting chats. It installs to
+  `%LOCALAPPDATA%\Programs\BOBI` because BOBI writes beside itself (its
+  config, `queue\`, `history\`), which Program Files would not allow.
+- **Deployment layout:** each `config.json` points at `../queue` and
+  `../history`, so `app\` and `server\` must sit side by side with those two
+  folders -- exactly what `dist/BOBI/` and the installer lay out. A one-file
+  build copied somewhere needs the same layout around it.
 
-**Deployment note:** wherever you place the built folder, it needs to sit as
-a **sibling of `queue/` and `history/`** — the same depth `app/`/`server/`
-occupy in this tree — since `config.json`'s paths are relative to it. The
-copied config is the source one verbatim, so `dist/` needs its own `queue/`
-and `history/` beside `dist/app/` and `dist/server/`.
+### Windows Defender
+
+A brand-new, **unsigned one-file** PyInstaller exe is often flagged by
+Defender's machine-learning check (it reported `Trojan:Win32/Bearfoos.B!ml`
+on a test build of `BOBI.exe` here). It is a false positive: a one-file exe
+unpacks itself to a temp folder on every start, which is what self-extracting
+malware also does. In practice:
+
+| | Flagged? |
+|---|---|
+| Running from Python (`py -3.14 app\main.py`) | Never -- there is no new exe |
+| Folder build / installer, **signed** with a code-signing certificate | Very rarely |
+| Folder build / installer, unsigned | Seldom (not on this machine so far), but every rebuild is judged anew |
+| One-file build, unsigned | Most often |
+
+To give BOBI to other people, sign the folder build's two exes and the
+installer (a certificate from IT, a commercial one, or Microsoft's Trusted
+Signing). A wrongly flagged build can also be reported at
+microsoft.com/wdsi/filesubmission.
 
 ### Brand assets
 
@@ -509,31 +536,37 @@ looked up, and more).
 ## Project structure
 
 ```
-app/                  Chat app -- a desktop window or a web server, per `mode`
-  main.py             Entry point (config + mode), fatal-error logging
-  api.py              The methods both transports call: sessions, send/poll, status
+app/                  Chat app -- a desktop window and/or a web server
+  main.py             Entry point (config, launcher or mode), fatal-error logging
+  launcher.py         The startup window: Local agent / Web server, starts the LLM server
+  api.py              The methods both transports call: sessions, send/poll, status,
+                      attachments, Chat/Code sessions and folders, Allow/Deny
   remote_server.py    Web mode: static files + /api/ over HTTP
   profiles.py         Web mode: one history and one client_id per person
-  config.json         App config (mode, dirs, client_id, web host/port)
-  web/                Chat UI -- index.html, style.css, app.js
+  config.json         App config (launcher, dirs, client_id, llm_server, web)
+  web/                UI -- index.html/app.js/style.css, launcher.html/js/css
 contract/             Shared code imported by BOTH halves
   queue_io.py         Atomic write / claim / read -- the rule that must not drift
 server/               Queue watcher
   main.py             Entry point, poll loop, heartbeat, request handling
+  agent.py            Code mode: the tool loop, pausing for approval, resuming
+  tools.py            Code mode: the tools, confined to the chosen folder
+  attachments.py      Attached files -> the user message, within a budget
   context_store.py    Context window 2: the LLM conversation context
   llm_client.py       HTTP client for the LLM (ADAPTER methods to fill in)
   blocks.py           Raw reply text -> typed UI blocks (+ inline spans)
-  config.json         Server config (dirs, prompt, modes, token budget, llm block)
-  context/            Per-session LLM context (server-owned)
+  config.json         Server config (dirs, prompt, modes, budgets, llm, agent)
+  context/            Per-session LLM context and paused Code turns (server-owned)
 queue/                Folder-based message queue
   requests/           App drops request JSON here
   processing/         Server claims requests here while working
   responses/          Server drops response JSON here
   server.status.json  Server heartbeat -- also carries the model/mode lists
-dist/                 PyInstaller build output (gitignored; see "Packaging")
+packaging/            build.py (all three builds) and installer.nsi (NSIS)
+dist/, build/         Build output and scratch (gitignored; see "Packaging")
 history/              Session history (one JSON file per session)
-tests/                141 tests
-.vscode/tasks.json    PyInstaller build tasks for app/ and server/
+tests/                640 tests
+.vscode/tasks.json    Build tasks: one-file, folder, installer
 .github/skills/       Implementation contracts (message shapes, queue rules,
                       LLM adapter, block rendering, packaging, planning)
 ```
