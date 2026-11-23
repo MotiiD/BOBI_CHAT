@@ -66,30 +66,48 @@
 
       <div id="scroll-hint" class="scroll-hint hidden">New messages ↓</div>
 
+      <!-- One box, one row under it -- the layout Claude desktop uses.
+
+           In the box: attach on the left, the field, send on the right.
+           Under it: the working folder on the left (Code mode only), the
+           mode and model pickers on the right.
+
+           The attach button and the folder button are in the markup now
+           and hidden until the features behind them exist (HANDOFF Tasks
+           16 and 17); a control that does nothing is worse than none. -->
       <form id="composer" class="composer" autocomplete="off">
         <div class="composer-box">
+          <button id="attach-btn" class="composer-icon hidden" type="button"
+                  title="Attach files" aria-label="Attach files">+</button>
           <!-- dir="auto" lets the browser pick direction from the first strong
                character, so Hebrew types right-to-left without forcing RTL on
                English. -->
           <textarea id="prompt" rows="1" placeholder="Send a message…"
                     dir="auto" spellcheck="false"></textarea>
-          <div class="composer-controls">
-            <label class="picker">
-              <span class="picker-label">Model</span>
-              <select id="model-select" title="Which model to send this to"></select>
+          <button id="send" class="send-btn" type="submit"
+                  title="Send (Enter) · Shift+Enter for a new line"
+                  aria-label="Send">↑</button>
+        </div>
+
+        <div class="composer-bar">
+          <div class="composer-bar-start">
+            <button id="folder-btn" class="bar-btn hidden" type="button"
+                    title="The folder Code mode works in">
+              <span class="bar-icon" aria-hidden="true">▭</span>
+              <span id="folder-label">Choose folder</span>
+            </button>
+            <span id="pending-note" class="pending-note"></span>
+          </div>
+          <div class="composer-bar-end">
+            <label class="bar-select" title="Which system prompt to answer with">
+              <select id="mode-select" aria-label="Mode"></select>
             </label>
-            <!-- Pushed to the far end of the row by .picker-mode's auto margin. -->
-            <label class="picker picker-mode">
-              <select id="mode-select" title="Which system prompt to answer with"></select>
+            <label class="bar-select bar-select-model" title="Which model to send this to">
+              <select id="model-select" aria-label="Model"></select>
             </label>
           </div>
         </div>
-        <button id="send" type="submit" title="Send (Enter)">Send</button>
       </form>
-      <div class="composer-hint">
-        <span>Enter to send · Shift+Enter for a new line</span>
-        <span id="pending-note"></span>
-      </div>
     </main>
 
   </div>

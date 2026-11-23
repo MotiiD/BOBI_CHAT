@@ -993,8 +993,11 @@ function setBusy(busy) {
   // time -- but the button itself stays enabled and turns into Stop, rather
   // than being disabled the way it was before Stop existed.
   promptEl.disabled = busy;
-  $("send").textContent = busy ? "Stop" : "Send";
-  $("send").title = busy ? "Stop waiting for a reply" : "Send (Enter)";
+  const send = $("send");
+  send.textContent = busy ? "■" : "↑";
+  send.classList.toggle("is-stop", busy);
+  send.title = busy ? "Stop waiting for a reply" : "Send (Enter) · Shift+Enter for a new line";
+  send.setAttribute("aria-label", busy ? "Stop" : "Send");
   $("pending-note").textContent = busy ? "waiting for a reply…" : "";
   if (!busy) promptEl.focus();
 }

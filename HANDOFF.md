@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Task 14 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–15 done)*
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -542,11 +542,24 @@ As built:
 **Done:** `tests/test_launcher.py` (40) and `TestLauncher` in
 `tests/test_modes.py` (8). Suite: **363 run, OK (19 skipped)**.
 
-### Task 15 — Composer redesign  *(next)*
+### Task 15 — Composer redesign ✅ Done
 Row under the input like Claude desktop: left **Choose folder ▾** (code only),
 right model picker (+ mode picker in chat); **+** attach button. UI only.
 
-### Task 16 — Text file attachments (both halves)
+As built (`index.html`, `style.css`, `setBusy()` in `app.js`): one rounded
+box with `#attach-btn` (+), `#prompt`, and `#send` (↑, turns into ■ Stop with
+`.is-stop` and `aria-label="Stop"`); under it `.composer-bar` with
+`#folder-btn` + `#pending-note` on the left and `#mode-select` /
+`#model-select` (`.bar-select`, text-styled with a drawn chevron, model in
+full ink) on the right. The old `.composer-hint` row is gone; its "Enter to
+send · Shift+Enter" text is now the send button's tooltip.
+**`#attach-btn` and `#folder-btn` ship with `class="hidden"`** — Tasks 16 and
+17 un-hide them when there is something behind them. Checked in a browser
+with a fake bridge: dark and light, Stop state, 760 px wide, field growth
+capped at 190 px with the buttons pinned to the bottom edge. Suite unchanged
+at 363.
+
+### Task 16 — Text file attachments (both halves)  *(next)*
 Attach with **+** or drag & drop; app validates (≤ 10 MB, UTF-8/UTF-16, no
 NUL); history keeps names only; server inlines as fenced blocks with a token
 cap and a "[truncated]" note; `remote_server` caps the request body.
