@@ -483,7 +483,7 @@ every machine. `python -m unittest discover -s tests` was 297 either way.
 
 ---
 
-## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–19 done)*
+## v2 — Launcher, Chat/Code modes, attachments, tool calling  *(in progress: Tasks 14–20 done)*
 
 Requested by the owner. Baseline before any of it: clean tree,
 `python -m unittest discover -s tests` → **315 run, OK (19 skipped)**.
@@ -751,12 +751,53 @@ must call it**:
 **Done:** `tests/test_tools.py` (107, every review proof of concept a
 regression test). Suite: **595 run, OK (30 skipped)**.
 
-### Task 20 — Agent loop with approvals  *(next)*
+### Task 20 — Agent loop with approvals ✅ Done
 `server/agent.py`; a tool needing approval saves loop state and answers
 `needs_approval`; `resume_of` continues. Only the final answer goes into
 window 2; an LLM failure mid-loop stores no assistant turn.
 
-### Task 21 — Tool and approval rendering (app)
+As built (the wire is in the message-contract skill, "Resuming a Code turn"):
+- **Server**:
+  - `main.handle_request` hands `"agent": "code"` requests (with a config)
+    to `agent.handle`.
+  - The loop: `complete_with_tools`, read-only calls through `tools.run`, and
+    approval calls through `tools.preview`. An error card goes straight back
+    to the model; otherwise the turn pauses.
+  - While paused, the checkpoint is `context/<session>.agent.json` (scratch
+    messages, pending calls, card, steps, model, workspace). A resume runs
+    `tools.run_approved` or a denial, then continues.
+  - Ends: an answer (stored with a `[Tools used this turn: …]` line), an LLM
+    failure (`error`, no assistant turn), or the `max_steps` limit (`error`).
+  - The heartbeat is written before every LLM call (`on_step`).
+  - Older tool outputs are cut once `agent.budget_tokens` (default 64k, never
+    below `context_budget_tokens`) is reached.
+  - The system prompt is `agent.system_prompt`, with `{folder}`, `{os}` and
+    `{shell}` filled in, or the built-in one.
+- **Blocks**: `blocks.tool_block` and `blocks.approval_block`. Both have a
+  `content` fallback, so today's renderer shows their title until Task 21
+  draws them properly.
+- **App**:
+  - `Api.approve(request_id, decision)` writes the resume request.
+  - The decided card keeps `decision` and `resume_request_id`.
+  - Continuations get `turn_of`, so Retry, `_is_unanswered` and
+    `_session_for_request` understand them.
+  - Code turns time out after `code_request_timeout_seconds` (app config,
+    default 900).
+
+**Done:** `tests/test_agent.py` (29), `TestApprove` in `test_code_mode.py`
+(8), and `TestCodeEndToEnd` in `test_end_to_end.py`: the real server process,
+a scripted OpenAI-compatible model over HTTP, `read_file` run, a pause on
+`write_file`, `Api.approve("allow")`, the file written, and context window 2
+holding only the question and the answer.
+
+A code review found one bug, now fixed and pinned by a test: the folder check
+ran before the user turn was stored, so an edit that hit a missing folder
+never unwound the old turn on the server. The turn is now stored first, as
+in Chat.
+
+Suite: **633 run, OK (30 skipped)**.
+
+### Task 21 — Tool and approval rendering (app)  *(next)*
 `tool` blocks (collapsible), `approval` blocks (Allow/Deny), longer timeout
 for code turns.
 

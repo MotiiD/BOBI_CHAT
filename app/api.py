@@ -56,6 +56,9 @@ HEARTBEAT_GOOD_WITHIN = 15.0
 # up on a request that is still legitimately in flight.
 DEFAULT_REQUEST_TIMEOUT = 180.0
 
+# The same for a Code turn, which may make many LLM calls before it answers.
+DEFAULT_CODE_REQUEST_TIMEOUT = 900.0
+
 
 def plain_text(blocks):
     """Flatten blocks for searching and for the sidebar preview."""
@@ -198,6 +201,7 @@ class Api:
         log=None,
         code_mode=False,
         pick_folder=None,
+        code_request_timeout=DEFAULT_CODE_REQUEST_TIMEOUT,
     ):
         self.requests_dir = requests_dir
         self.responses_dir = responses_dir
@@ -207,6 +211,9 @@ class Api:
             os.path.dirname(requests_dir), "server.status.json"
         )
         self.request_timeout = request_timeout
+        # A Code turn is many LLM calls and tool runs, not one: it gets far
+        # longer before the app gives up on it.
+        self.code_request_timeout = max(code_request_timeout, request_timeout)
         self._log = log or (lambda message: None)
 
         # Code mode works on folders of THIS machine, so only the desktop
@@ -218,6 +225,8 @@ class Api:
 
         # request_id -> the monotonic time we sent it, so we can time out.
         self._pending = {}
+        # request_id -> its own timeout, for the requests that are not chats.
+        self._timeouts = {}
 
         # Whose files these are in the shared STAGED store. Not client_id: an
         # id that is never sent anywhere cannot be guessed by another profile.
@@ -666,6 +675,8 @@ class Api:
                                          "attachments": files}])
             return None
         self._pending[request_id] = time.monotonic()
+        if kind == "code":
+            self._timeouts[request_id] = self.code_request_timeout
 
         message = {
             "role": "user",
@@ -708,6 +719,9 @@ class Api:
         session = self._sessions.get(self._current_session_id)
         if not session:
             return None
+        # A Code turn's later replies (after an Allow / Deny) carry their own
+        # request ids; Retry on one of them means the whole turn.
+        request_id = self._turn_root(session, request_id)
 
         original = next(
             (
@@ -726,7 +740,8 @@ class Api:
         files = self._load_attachments(request_id) if original.get("attachments") else []
 
         session["messages"] = [
-            m for m in session["messages"] if m.get("request_id") != request_id
+            m for m in session["messages"]
+            if m.get("request_id") != request_id and m.get("turn_of") != request_id
         ]
         self._save_session(session["session_id"])
         sent = self._queue_turn(prompt, model, mode, request_id, files)
@@ -821,6 +836,7 @@ class Api:
         surprising the user with a reply to something they stopped.
         """
         self._pending.pop(request_id, None)
+        self._timeouts.pop(request_id, None)
 
         session_id = self._session_for_request(request_id)
         session = self._sessions.get(session_id) if session_id else None
@@ -843,25 +859,122 @@ class Api:
             "request_id": request_id,
             "timestamp": now,
         }
+        root = self._turn_root(session, request_id)
+        if root != request_id:
+            message["turn_of"] = root
         session["messages"].append(message)
         session["updated_at"] = now
         self._save_session(session_id)
         return {**message, "session_id": session_id}
 
+    # -- Code: Allow / Deny --
+
+    def approve(self, request_id, decision):
+        """Answer the change a paused Code turn is waiting on.
+
+        `request_id` is the reply that asked (status "needs_approval");
+        `decision` is "allow" or "deny". Sends a resume request carrying the
+        ids from the reply's approval block -- never the change itself: the
+        server runs only what it showed, from its own checkpoint.
+
+        Returns {"request_id", "session_id", "decision"} for the request now
+        in flight, or None if there is nothing to decide (already decided,
+        unknown, or this window has no Code mode).
+        """
+        if not self._code_mode or decision not in ("allow", "deny"):
+            return None
+        found = self._waiting_approval(request_id)
+        if found is None:
+            return None
+        session, message, block = found
+
+        resume_id = str(uuid.uuid4())
+        now = self._now()
+        try:
+            atomic_write_json(
+                os.path.join(self.requests_dir, f"{resume_id}.json"),
+                {
+                    "request_id": resume_id,
+                    "client_id": self.client_id,
+                    "session_id": session["session_id"],
+                    # No new words: this request carries a decision, and the
+                    # server continues the turn it saved.
+                    "prompt": "",
+                    "model": "",
+                    "mode": "",
+                    "edit_of": "",
+                    "attachments": [],
+                    "agent": "code",
+                    "workspace": session.get("workspace", ""),
+                    "resume_of": block.get("resume_of", ""),
+                    "approval": {"call_id": block.get("call_id", ""), "decision": decision},
+                    "created_at": now,
+                },
+            )
+        except OSError as exc:
+            self._log(f"Could not write the decision {resume_id[:8]} to the queue: {exc}")
+            return None
+
+        block["decision"] = decision
+        block["resume_request_id"] = resume_id
+        self._pending[resume_id] = time.monotonic()
+        self._timeouts[resume_id] = self.code_request_timeout
+        session["updated_at"] = now
+        self._save_session(session["session_id"])
+        return {"request_id": resume_id, "session_id": session["session_id"], "decision": decision}
+
+    def _waiting_approval(self, request_id):
+        """(session, message, block) for an undecided approval in the reply
+        `request_id`, or None."""
+        for session in self._sessions.values():
+            if self._kind(session) != "code":
+                continue
+            for message in session["messages"]:
+                if message.get("role") != "bot" or message.get("request_id") != request_id:
+                    continue
+                if message.get("status") != "needs_approval":
+                    return None
+                for block in reversed(message.get("blocks") or []):
+                    if block.get("type") == "approval" and not block.get("decision"):
+                        return session, message, block
+                return None
+        return None
+
+    def _resumed_by(self, session, request_id):
+        """The reply whose approval was answered by the request `request_id`."""
+        for message in session["messages"]:
+            if message.get("role") != "bot":
+                continue
+            for block in message.get("blocks") or []:
+                if block.get("type") == "approval" and block.get("resume_request_id") == request_id:
+                    return message
+        return None
+
+    def _turn_root(self, session, request_id):
+        """The user turn a request belongs to: itself, or -- for a request
+        that resumed a Code turn -- the question that turn started with."""
+        asked = self._resumed_by(session, request_id)
+        if asked is None:
+            return request_id
+        return asked.get("turn_of") or asked.get("request_id") or request_id
+
     def _record_reply(self, response):
         session = self._sessions.get(response.get("session_id"))
         if not session:
             return
-        session["messages"].append(
-            {
-                "role": "bot",
-                "blocks": response.get("blocks", []),
-                "status": response.get("status", "ok"),
-                "usage": response.get("usage", {}),
-                "request_id": response.get("request_id", ""),
-                "timestamp": response.get("created_at", self._now()),
-            }
-        )
+        request_id = response.get("request_id", "")
+        message = {
+            "role": "bot",
+            "blocks": response.get("blocks", []),
+            "status": response.get("status", "ok"),
+            "usage": response.get("usage", {}),
+            "request_id": request_id,
+            "timestamp": response.get("created_at", self._now()),
+        }
+        root = self._turn_root(session, request_id)
+        if root != request_id:
+            message["turn_of"] = root
+        session["messages"].append(message)
         session["updated_at"] = self._now()
         self._save_session(session["session_id"])
 
@@ -895,6 +1008,7 @@ class Api:
             self._record_reply(response)
             results.append(response)
             self._pending.pop(request_id, None)
+            self._timeouts.pop(request_id, None)
             self._discard(path)
 
         results.extend(self._expire_stale())
@@ -910,12 +1024,13 @@ class Api:
         expired = [
             request_id
             for request_id, sent_at in self._pending.items()
-            if now - sent_at > self.request_timeout
+            if now - sent_at > self._timeouts.get(request_id, self.request_timeout)
         ]
 
         results = []
         for request_id in expired:
             self._pending.pop(request_id, None)
+            self._timeouts.pop(request_id, None)
             session_id = self._session_for_request(request_id)
             response = {
                 "request_id": request_id,
@@ -954,7 +1069,7 @@ class Api:
             asked = any(
                 m["role"] == "user" and m.get("request_id") == request_id
                 for m in session["messages"]
-            )
+            ) or self._resumed_by(session, request_id) is not None
             if not asked:
                 continue
             answered = any(
@@ -969,4 +1084,6 @@ class Api:
             for message in session["messages"]:
                 if message.get("request_id") == request_id:
                     return session["session_id"]
+            if self._resumed_by(session, request_id) is not None:
+                return session["session_id"]
         return None

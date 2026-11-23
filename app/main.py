@@ -256,6 +256,7 @@ def _open_chat_window(config, web_dir):
         # are this machine's, chosen by whoever is sitting at it.
         code_mode=True,
         pick_folder=pick_folder,
+        code_request_timeout=config.get("code_request_timeout_seconds", 900),
     )
 
     window["handle"] = webview.create_window(

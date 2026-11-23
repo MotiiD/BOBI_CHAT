@@ -192,5 +192,161 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(response["status"], "ok")
 
 
+class ScriptedModel:
+    """A tiny OpenAI-compatible endpoint: GET /v1/models, and POST
+    /v1/chat/completions answered from a script. Records every request."""
+
+    def __init__(self, script):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        self.script = list(script)
+        self.received = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send(self, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._send({"object": "list", "data": [{"id": "fake-model", "object": "model"}]})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                outer.received.append(json.loads(self.rfile.read(length)))
+                message = outer.script.pop(0) if outer.script else {"role": "assistant", "content": "(end)"}
+                self._send({"choices": [{"message": message}]})
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}/v1/chat/completions"
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class TestCodeEndToEnd(unittest.TestCase):
+    """A Code turn through the real server process, a model on the wire, the
+    real tools, and the app's Allow -- the whole of HANDOFF Task 20."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.mkdtemp()
+        cls.requests_dir = os.path.join(cls.tmpdir, "queue", "requests")
+        cls.responses_dir = os.path.join(cls.tmpdir, "queue", "responses")
+        cls.status_path = os.path.join(cls.tmpdir, "queue", "server.status.json")
+        cls.history_dir = os.path.join(cls.tmpdir, "history")
+        cls.project = os.path.join(cls.tmpdir, "project")
+        os.makedirs(cls.requests_dir)
+        os.makedirs(cls.responses_dir)
+        os.makedirs(cls.project)
+        with open(os.path.join(cls.project, "README.md"), "w", encoding="utf-8") as f:
+            f.write("# Demo\n")
+
+        def tool_call(call_id, name, **arguments):
+            return {"id": call_id, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+        cls.model = ScriptedModel([
+            {"role": "assistant", "content": None, "tool_calls": [
+                tool_call("t1", "read_file", path="README.md"),
+                tool_call("t2", "write_file", path="hello.txt", content="hello from BOBI\n"),
+            ]},
+            {"role": "assistant", "content": "Read the README and created hello.txt."},
+        ])
+
+        config_path = os.path.join(cls.tmpdir, "config.json")
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "requests_dir": "queue/requests",
+                "responses_dir": "queue/responses",
+                "context_dir": "context",
+                "context_budget_tokens": 16000,
+                "reserve_output_tokens": 1024,
+                "llm": {"enabled": True, "endpoint": cls.model.url, "api_key": "k",
+                        "model": "fake-model", "models": ["fake-model"], "max_retries": 0},
+            }, f)
+        cls.server = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "server", "main.py"), config_path],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.terminate()
+        try:
+            cls.server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            cls.server.kill()
+        cls.model.stop()
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
+
+    def wait_for_reply(self, api):
+        deadline = time.time() + DEADLINE
+        while time.time() < deadline:
+            if self.server.poll() is not None:
+                self.fail(f"server exited early:\n{self.server.stdout.read()}")
+            responses = api.poll_response()
+            if responses:
+                return responses[0]
+            time.sleep(0.2)
+        self.fail("no response within the deadline")
+
+    def test_a_change_waits_for_allow_then_happens(self):
+        api = Api(self.requests_dir, self.responses_dir, "client-code", self.history_dir,
+                  status_path=self.status_path, request_timeout=DEADLINE, code_mode=True)
+        api.new_session("code")
+        api.set_workspace(self.project)
+        sent = api.send_prompt("Say hello in a file")
+
+        paused = self.wait_for_reply(api)
+        self.assertEqual(paused["status"], "needs_approval", paused)
+        kinds = [b["type"] for b in paused["blocks"]]
+        self.assertEqual(kinds, ["tool", "approval"])
+        self.assertIn("# Demo", paused["blocks"][0]["output"])
+        self.assertIn("+hello from BOBI", paused["blocks"][1]["body"])
+        self.assertFalse(os.path.exists(os.path.join(self.project, "hello.txt")))
+
+        api.approve(paused["request_id"], "allow")
+        final = self.wait_for_reply(api)
+        self.assertEqual(final["status"], "ok", final)
+        self.assertEqual(final["blocks"][-1]["content"], "Read the README and created hello.txt.")
+        with open(os.path.join(self.project, "hello.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "hello from BOBI\n")
+
+        # The model was offered the tools, and saw both calls answered.
+        first, second = self.model.received
+        self.assertIn("write_file", [t["function"]["name"] for t in first["tools"]])
+        answered = [m["tool_call_id"] for m in second["messages"] if m["role"] == "tool"]
+        self.assertEqual(answered, ["t1", "t2"])
+
+        # Context window 2: the question and the final answer, nothing between.
+        with open(os.path.join(self.tmpdir, "context", sent["session_id"] + ".json"),
+                  encoding="utf-8") as f:
+            stored = json.load(f)["messages"]
+        self.assertEqual([m["role"] for m in stored], ["user", "assistant"])
+        self.assertIn("[Tools used this turn:", stored[1]["content"])
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmpdir, "context", sent["session_id"] + ".agent.json")))
+
+        # And the transcript holds the whole turn in order.
+        transcript = api.load_session(sent["session_id"])["messages"]
+        self.assertEqual([m["role"] for m in transcript], ["user", "bot", "bot"])
+        self.assertEqual(transcript[1]["blocks"][-1]["decision"], "allow")
+        self.assertEqual(transcript[2]["turn_of"], sent["request_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

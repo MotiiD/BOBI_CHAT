@@ -55,9 +55,8 @@ things keep that safe:
   window builds one. Web mode's Apis always send `"chat"` and `""`.
 - `choose_folder`, `set_workspace` and `get_recent_folders` are not on
   `remote_server`'s allowlist.
-- The server must check the path again before acting on it. Until the Code
-  agent exists (HANDOFF Task 20) the server ignores both fields, and a code
-  turn is answered like a chat.
+- The server checks the path again (`tools.open_workspace`) before acting on
+  it, and every tool is confined to it (`server/tools.py`).
 
 There is no `history` field and there must never be one. See
 [Session model](#session-model).
@@ -113,7 +112,7 @@ Written by the server into `queue/responses/{request_id}.json`.
   "request_id": "uuid-v4",       // echoes the originating request
   "client_id":  "uuid-v4",       // echoed; the app rejects anything not its own
   "session_id": "uuid-v4",       // echoed, so the reply lands in the right chat
-  "status":     "ok | error",    // "error" -> blocks describe the failure
+  "status":     "ok | error | needs_approval",  // see "Resuming a Code turn"
   "blocks": [                    // ordered display blocks; see design-directives
     {"type": "text", "content": "..."}
   ],
@@ -150,6 +149,57 @@ no `spans` key at all. The UI maps each span to an element and sets
 `textContent` — the server never sends markup, so a stray asterisk or angle
 bracket in model output cannot become live markup.
 
+## Resuming a Code turn
+
+A Code turn (`"agent": "code"`) can need the user before it can finish:
+`write_file`, `edit_file` and `run_command` only run after they say Allow.
+The server cannot wait for a click — it is one loop serving every queue — so
+it **pauses** the turn instead (`server/agent.py`):
+
+1. It saves the turn to `server/context/<session_id>.agent.json` (the
+   checkpoint) and answers with `"status": "needs_approval"`. The blocks are
+   the steps so far, then one `approval` block:
+
+   ```jsonc
+   {"type": "approval",
+    "content": "Edit src/app.py",        // title; the fallback text
+    "kind": "diff | command",
+    "body": "--- a/src/app.py\n+++ ...", // the exact change or command line
+    "note": "...",                       // optional
+    "call_id": "call_abc",               // which call this is
+    "resume_of": "<request_id of THIS response>"}
+   ```
+
+   Steps the model took are `tool` blocks: `{"type": "tool", "name",
+   "content": <one-line summary>, "ok", "output": <first 4000 chars>}`.
+
+2. The app answers with a **resume request** (`Api.approve`): a new
+   `request_id`, `"prompt": ""`, and
+
+   ```jsonc
+   "resume_of": "<the paused response's request_id>",
+   "approval": {"call_id": "call_abc", "decision": "allow | deny"}
+   ```
+
+   It carries ids, never the change. The server runs only the call it saved
+   and showed (`tools.run_approved` checks the call digest and that the file
+   is unchanged), or tells the model it was denied. Then it continues the
+   turn, which can end, fail, or pause again with a new `resume_of`.
+
+3. A resume request that does not match the checkpoint gets an `error`
+   response and changes nothing. That covers an old card, a second click, or
+   a checkpoint already gone. A new ordinary message in the session abandons
+   the paused turn.
+
+On the app side the continuation is recorded as another bot message with
+`"turn_of": <the user turn's request_id>`. That is how Retry and `_is_unanswered`
+find the turn it belongs to. The decided card keeps `decision` and
+`resume_request_id`.
+
+Context window 2 stores only the user message and the final answer (plus a
+`[Tools used this turn: ...]` line). Tool calls and results in between live in
+the checkpoint while paused, and are dropped when the turn ends.
+
 ## File naming
 
 - Request: `queue/requests/{request_id}.json`
@@ -165,8 +215,10 @@ renamed or misnamed file cannot deliver a reply to the wrong window.
 1. `request_id`, `client_id` and `session_id` are UUID v4 strings.
 2. `created_at` is ISO-8601 UTC, ending in `Z`.
 3. `prompt` is a non-empty string. The app strips whitespace and refuses to
-   send an empty prompt.
-4. `blocks` is a non-empty list whenever `status` is `"ok"`.
+   send an empty prompt. The one exception is a resume request (it carries a
+   decision, not words), whose `prompt` is `""`.
+4. `blocks` is a non-empty list whenever `status` is `"ok"` or
+   `"needs_approval"`; a `needs_approval` response ends in an `approval` block.
 5. When `status` is `"error"`, `blocks` still contains at least one block, in
    user-facing language — never a stack trace, an endpoint, or a key.
 6. **Every claimed request gets a response.** If handling crashes, the server

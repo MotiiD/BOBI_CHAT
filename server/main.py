@@ -5,6 +5,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
+import agent
 import attachments
 import blocks
 from context_store import ContextStore
@@ -125,6 +126,7 @@ def load_config(config_path=None):
     config.setdefault("context_budget_tokens", 8000)
     config.setdefault("reserve_output_tokens", 1024)
     config["modes"] = _normalise_modes(config)
+    config["agent"] = agent.settings(config)
 
     # The heartbeat lives in the queue root, beside requests/ and responses/,
     # so the app can find it from the paths it already has.
@@ -319,8 +321,16 @@ def _usage(store, context):
     }
 
 
-def handle_request(request, store, client, config=None):
-    """Rehydrate context window 2 for this session, call the LLM, persist."""
+def handle_request(request, store, client, config=None, on_step=None):
+    """Rehydrate context window 2 for this session, call the LLM, persist.
+
+    A Code request goes to the agent loop instead (server/agent.py). Without
+    a config there is no Code mode -- the folder, the tools and their limits
+    all come from it -- so such a request is answered as a chat.
+    """
+    if config and request.get("agent") == "code":
+        return agent.handle(request, store, client, config, on_step)
+
     session_id = request.get("session_id") or request["request_id"]
 
     context = store.load(session_id)
@@ -396,7 +406,12 @@ def process_requests(config, store, client):
             request = read_json(dst)
             if request is None:
                 raise ValueError("unreadable request file")
-            result = handle_request(request, store, client, config)
+            # A Code turn can take many LLM calls; the heartbeat keeps
+            # beating between them, or the app would call the server offline.
+            result = handle_request(
+                request, store, client, config,
+                on_step=lambda: write_heartbeat(config, client),
+            )
             write_response(build_response(request, result), config["responses_dir"])
             usage = result["usage"]
             line = (
@@ -406,7 +421,7 @@ def process_requests(config, store, client):
                 f"ctx~{usage['context_tokens']}/{usage['budget_tokens']}tok"
             )
             print(line)
-            if result["status"] != "ok":
+            if result["status"] not in ("ok", "needs_approval"):
                 log_line(config["log_path"], line)
         except Exception as exc:
             # The request is already claimed, so the app is waiting on a

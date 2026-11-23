@@ -267,5 +267,125 @@ class TestTheRequest(CodeModeTestCase):
         self.assertEqual((request["agent"], request["workspace"]), ("chat", ""))
 
 
+class TestApprove(CodeModeTestCase):
+    """The app's half of a paused Code turn: Allow / Deny become a request."""
+
+    def paused_turn(self, api):
+        self.code_session(api, self.project)
+        sent = api.send_prompt("make a file")
+        os.remove(os.path.join(self.requests_dir, sent["request_id"] + ".json"))
+        response = {
+            "request_id": sent["request_id"], "client_id": "client-A",
+            "session_id": sent["session_id"], "status": "needs_approval",
+            "blocks": [
+                {"type": "tool", "name": "read_file", "content": "Read a.py", "ok": True, "output": "x"},
+                {"type": "approval", "content": "Create b.txt", "kind": "diff", "body": "+hi",
+                 "call_id": "call-7", "resume_of": sent["request_id"]},
+            ],
+            "usage": {}, "created_at": "2026-01-01T00:00:00Z",
+        }
+        self.reply(response)
+        self.assertEqual(api.poll_response()[0]["status"], "needs_approval")
+        return sent
+
+    def reply(self, response):
+        with open(os.path.join(self.responses_dir, response["request_id"] + ".json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(response, f)
+
+    def test_allow_sends_the_ids_never_the_change(self):
+        api = self.make_api()
+        sent = self.paused_turn(api)
+        decided = api.approve(sent["request_id"], "allow")
+
+        request = self.only_request()
+        self.assertEqual(request["request_id"], decided["request_id"])
+        self.assertEqual(request["resume_of"], sent["request_id"])
+        self.assertEqual(request["approval"], {"call_id": "call-7", "decision": "allow"})
+        self.assertEqual((request["agent"], request["workspace"]), ("code", self.project))
+        self.assertEqual(request["prompt"], "")
+        self.assertNotIn("+hi", json.dumps(request))
+
+    def test_the_card_remembers_the_decision(self):
+        api = self.make_api()
+        sent = self.paused_turn(api)
+        api.approve(sent["request_id"], "deny")
+        card = api.load_session(sent["session_id"])["messages"][-1]["blocks"][-1]
+        self.assertEqual(card["decision"], "deny")
+        # Survives a restart.
+        reopened = self.make_api()
+        card = reopened.load_session(sent["session_id"])["messages"][-1]["blocks"][-1]
+        self.assertEqual(card["decision"], "deny")
+
+    def test_a_card_is_decided_once(self):
+        api = self.make_api()
+        sent = self.paused_turn(api)
+        self.assertIsNotNone(api.approve(sent["request_id"], "allow"))
+        self.assertIsNone(api.approve(sent["request_id"], "deny"))
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_nonsense_is_refused(self):
+        api = self.make_api()
+        sent = self.paused_turn(api)
+        self.assertIsNone(api.approve(sent["request_id"], "maybe"))
+        self.assertIsNone(api.approve("unknown", "allow"))
+        self.assertEqual(self.requests(), [])
+
+    def test_web_mode_cannot_approve(self):
+        api = self.make_api()
+        sent = self.paused_turn(api)
+        web = self.make_api(code_mode=False)
+        self.assertIsNone(web.approve(sent["request_id"], "allow"))
+
+    def test_the_continuation_lands_in_the_same_turn(self):
+        api = self.make_api()
+        sent = self.paused_turn(api)
+        decided = api.approve(sent["request_id"], "allow")
+        os.remove(os.path.join(self.requests_dir, decided["request_id"] + ".json"))
+        self.reply({"request_id": decided["request_id"], "client_id": "client-A",
+                    "session_id": sent["session_id"], "status": "error",
+                    "blocks": [{"type": "box", "style": "error", "content": "LLM down"}],
+                    "usage": {}, "created_at": "2026-01-01T00:00:01Z"})
+        api.poll_response()
+
+        last = api.load_session(sent["session_id"])["messages"][-1]
+        self.assertEqual(last["turn_of"], sent["request_id"])
+
+        # Retry on the failed continuation retries the whole question.
+        retried = api.retry(decided["request_id"])
+        self.assertIsNotNone(retried)
+        request = self.only_request()
+        self.assertEqual((request["prompt"], request["edit_of"]), ("make a file", sent["request_id"]))
+        messages = api.load_session(sent["session_id"])["messages"]
+        self.assertEqual([m["role"] for m in messages], ["user"])
+
+    def test_a_continuation_arriving_after_a_restart_is_kept(self):
+        api = self.make_api()
+        sent = self.paused_turn(api)
+        decided = api.approve(sent["request_id"], "allow")
+
+        reopened = self.make_api()          # the app was closed and opened again
+        self.reply({"request_id": decided["request_id"], "client_id": "client-A",
+                    "session_id": sent["session_id"], "status": "ok",
+                    "blocks": [{"type": "text", "content": "Done."}],
+                    "usage": {}, "created_at": "2026-01-01T00:00:01Z"})
+        reopened.poll_response()
+        last = reopened.load_session(sent["session_id"])["messages"][-1]
+        self.assertEqual(last["blocks"], [{"type": "text", "content": "Done."}])
+
+    def test_code_turns_wait_longer(self):
+        api = Api(self.requests_dir, self.responses_dir, "client-A", self.history_dir,
+                  request_timeout=0.0, code_mode=True, code_request_timeout=60)
+        self.code_session(api, self.project)
+        api.send_prompt("slow work")
+        self.assertEqual(api.poll_response(), [])
+
+        chat = Api(self.requests_dir, self.responses_dir, "client-B", self.history_dir,
+                   request_timeout=0.0, code_mode=True, code_request_timeout=60)
+        chat.new_session("chat")
+        chat.send_prompt("quick question")
+        self.assertEqual(chat.poll_response()[0]["status"], "error")
+
+
 if __name__ == "__main__":
     unittest.main()

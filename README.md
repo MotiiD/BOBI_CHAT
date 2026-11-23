@@ -159,9 +159,11 @@ of its logic.
   works in a folder on this computer: pick it under the message box (recent
   folders, or **Choose a folder…** for the system dialog). Ctrl+1 / Ctrl+2
   switch modes. Web mode is Chat only — a browser on the network never gets
-  to choose a folder on this machine. *For now a Code session answers like a
-  chat; the tools that read and change files in the folder come with HANDOFF
-  Tasks 18–21.*
+  to choose a folder on this machine. In a Code session the model can list,
+  read and search the folder on its own; writing a file, editing one, or
+  running a command waits for your **Allow** (it shows you the exact diff or
+  command first). Settings live under `agent` in `server/config.json`:
+  `max_steps` (25), `budget_tokens` (64000) and an optional `system_prompt`.
 - Right-to-left languages (Hebrew, Arabic) lay out correctly — the composer,
   bubbles, and rendered blocks all pick direction per-message rather than
   assuming left-to-right.
