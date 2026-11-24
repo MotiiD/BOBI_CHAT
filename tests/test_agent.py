@@ -139,6 +139,10 @@ class TestSimpleTurns(AgentTestCase):
         # The app asks on its card; the model must not ask in words first
         # (that made the user approve every command twice).
         self.assertIn("never ask for permission", system["content"])
+        # Each model call is slow on some setups: the prompt asks for few
+        # rounds -- independent tool calls together, commands chained.
+        self.assertIn("ONE reply", system["content"])
+        self.assertIn("&&", system["content"])
         for spec in sent["tools"]:
             if spec["function"]["name"] in ("write_file", "edit_file", "run_command"):
                 self.assertIn("do not ask in your reply", spec["function"]["description"])
