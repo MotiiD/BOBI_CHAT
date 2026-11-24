@@ -136,7 +136,12 @@ class TestSimpleTurns(AgentTestCase):
         self.assertEqual(system["role"], "system")
         for value in ENV.values():
             self.assertIn(value, system["content"])
-        self.assertIn("approval", system["content"])
+        # The app asks on its card; the model must not ask in words first
+        # (that made the user approve every command twice).
+        self.assertIn("never ask for permission", system["content"])
+        for spec in sent["tools"]:
+            if spec["function"]["name"] in ("write_file", "edit_file", "run_command"):
+                self.assertIn("do not ask in your reply", spec["function"]["description"])
 
     def test_the_environment_is_cleaned_and_has_fallbacks(self):
         client = ScriptedClient(reply(text="ok"), reply(text="ok"))

@@ -46,24 +46,27 @@ body { zoom: var(--zoom); }
    white text on a white popup: invisible. */
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #17191f;
-  --bg-side: #101216;
-  --bg-raised: #21242b;
-  --bg-input: #272b35;
-  --border: #313641;
+  /* Surfaces: the original palette with OKLab lightness raised 35% (owner's
+     request), hue kept. --text-faint was lifted with them so it keeps the
+     same 3.5:1 contrast on the page it had before. */
+  --bg: #202227;
+  --bg-side: #17191e;
+  --bg-raised: #2c2f37;
+  --bg-input: #343842;
+  --border: #404551;
   --text: #e6e8ee;
   --text-dim: #969cad;
-  --text-faint: #646b7d;
+  --text-faint: #6f7688;
   --accent: #6ea8fe;
   --accent-ink: #0b0d11;
-  --bubble-user: #363d4d;
+  --bubble-user: #464e5e;
   --info: #6ea8fe;
   --success: #5fd39a;
   --warning: #e8b64c;
   --error: #f2777a;
   /* Code sits below the page surface in both themes -- it has to read as a
      separate material, not as more page. */
-  --bg-code: #111319;
+  --bg-code: #191b20;
   /* Callout tints are the accent hue at low alpha rather than a mixed hex, so
      one value works over either theme's background. */
   --tint-info: rgba(110, 168, 254, 0.10);

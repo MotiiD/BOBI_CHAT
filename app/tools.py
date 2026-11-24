@@ -1154,7 +1154,7 @@ TOOLS = {
         "approval": True,
         "description": (
             "Create a file, or replace a file's entire content (saved as UTF-8). The user "
-            "is asked to approve first. To change part of an existing file, use edit_file."
+            "is shown it and allows it in the app; do not ask in your reply, just call it. To change part of an existing file, use edit_file."
         ),
         "parameters": {
             "path": {"type": "string", "description": "File, relative to the workspace. Missing folders are created."},
@@ -1167,7 +1167,7 @@ TOOLS = {
         "approval": True,
         "description": (
             "Replace one exact piece of text in a UTF-8 file. old_text must match exactly "
-            "one place in the file, including indentation. The user is asked to approve first."
+            "one place in the file, including indentation. The app asks the user to allow it; do not ask in your reply, just call it."
         ),
         "parameters": {
             "path": {"type": "string", "description": "File, relative to the workspace."},
@@ -1181,7 +1181,7 @@ TOOLS = {
         "approval": True,
         "description": (
             "Run one shell command line (the shell named in the system prompt) in the "
-            "workspace folder and return its output. The user is asked to approve first. "
+            "workspace folder and return its output. The app asks the user to allow it; do not ask in your reply, just call it. "
             "Nothing can be typed into it, and anything it starts is stopped when it "
             "finishes, so do not run interactive programs or background servers."
         ),
