@@ -49,6 +49,17 @@ normal user. On upgrade, program files are replaced, an existing
 `config.json` is left alone, and `history\` is never touched. The uninstaller
 asks before deleting chats; a silent uninstall (`/S`) keeps them.
 
+The Components page chooses **BOBI app (agent)**, **LLM server**, or both
+(the default; at least one is enforced in `.onSelChange`). Shortcuts,
+`DisplayIcon` and the finish page's "Start BOBI" follow what was installed
+(the server's shortcut is "BOBI Server"). A reinstall preselects what is on
+disk; an unticked component that is already there is left in place.
+`/COMPONENTS=app|server|both` sets it from the command line; any other value
+aborts. An app-only install has no `..\server\BOBI-SERVER.exe`, so
+`launcher.server_command` returns None and the launcher never tries to start
+a server (`server_here: false`); an explicit `llm_server.path` that is
+missing is still an error.
+
 ---
 
 ## Gotchas, each one found the hard way
@@ -256,7 +267,10 @@ looks like a dropper. The folder build was not flagged.
 read-only for a normal user. Each `config.json` is installed with
 `SetOverwrite off`, so an upgrade keeps the user's `client_id`, model and
 settings; `history\` is never in the payload. Test an installer with `/S
-/D=<temp folder>` rather than installing over a real copy.
+/D=<temp folder>` rather than installing over a real copy -- and back up
+`HKCU\Software\BOBI` and the BOBI uninstall key first: a test install takes
+them over, and its uninstall deletes them (and the Start menu / desktop
+shortcuts) even if another copy is installed elsewhere.
 
 ---
 

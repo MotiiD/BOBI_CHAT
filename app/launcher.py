@@ -81,7 +81,7 @@ def heartbeat_is_fresh(status_path, now=None):
         return False
 
 
-def server_command(config, app_dir, frozen=None):
+def server_command(config, app_dir, frozen=None, exists=os.path.isfile):
     """The command that starts the LLM server, or None if there is none.
 
     `llm_server.path` in app/config.json wins, resolved against the app's own
@@ -89,6 +89,11 @@ def server_command(config, app_dir, frozen=None):
     packaged build each put it: `../server/` beside `app/`. The two builds sit
     in separate folders on purpose -- both read a file called config.json from
     beside themselves.
+
+    A packaged app with no server beside it is an app-only install (the
+    installer's "BOBI app" without "LLM server"): the server runs on another
+    computer, so there is nothing here to start -- None, not an error. An
+    explicit path that is missing is still an error, from ensure_running().
     """
     if frozen is None:
         frozen = getattr(sys, "frozen", False)
@@ -98,6 +103,8 @@ def server_command(config, app_dir, frozen=None):
         target = os.path.normpath(os.path.join(app_dir, explicit))
     elif frozen:
         target = os.path.normpath(os.path.join(app_dir, "..", "server", SERVER_EXE))
+        if not exists(target):
+            return None
     else:
         target = os.path.normpath(os.path.join(app_dir, "..", "server", "main.py"))
 
@@ -326,8 +333,13 @@ class LauncherApi:
         self._web = None       # {"host", "port", "stop"} while serving
         self._local_open = False
 
+    def _server_here(self):
+        """False on an app-only install: the server is on another computer."""
+        return bool(self._server.command)
+
     def _auto_start(self):
-        return (self._config.get("llm_server") or {}).get("auto_start", True) is not False
+        return (self._server_here()
+                and (self._config.get("llm_server") or {}).get("auto_start", True) is not False)
 
     def _web_settings(self):
         settings = self._config.get("web") or {}
@@ -360,6 +372,7 @@ class LauncherApi:
             "choice": load_choice(self._choice_path),
             "llm_server": self._server.status(),
             "auto_start": self._auto_start(),
+            "server_here": self._server_here(),
             "web": web,
         }
 

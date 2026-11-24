@@ -149,9 +149,19 @@ class TestServerCommand(unittest.TestCase):
 
     def test_packaged_runs_the_server_exe_from_its_own_folder(self):
         self.assertEqual(
-            server_command({}, self.app_dir, frozen=True),
+            server_command({}, self.app_dir, frozen=True, exists=lambda path: True),
             [os.path.join("C:\\", "bobi", "server", "BOBI-SERVER.exe")],
         )
+
+    def test_a_packaged_app_with_no_server_beside_it_has_none_to_start(self):
+        # An app-only install: the server is on another computer.
+        self.assertIsNone(server_command({}, self.app_dir, frozen=True, exists=lambda path: False))
+
+    def test_an_explicit_path_is_kept_even_if_missing(self):
+        # Someone configured it: a missing one is an error they should see.
+        config = {"llm_server": {"path": "../srv/BOBI-SERVER.exe"}}
+        self.assertIsNotNone(server_command(config, self.app_dir, frozen=True,
+                                            exists=lambda path: False))
 
     def test_an_explicit_path_is_resolved_against_the_app_folder(self):
         config = {"llm_server": {"path": "../srv/BOBI-SERVER.exe"}}
@@ -315,8 +325,9 @@ class TestChoice(LauncherTestCase):
 
 
 class FakeServer:
-    def __init__(self, result=None):
+    def __init__(self, result=None, command=("BOBI-SERVER.exe",)):
         self.result = result or {"ok": True, "started": True}
+        self.command = list(command) if command else None
         self.ensured = 0
         self.stopped = 0
 
@@ -419,6 +430,17 @@ class TestLauncherApi(LauncherTestCase):
         api = self.make_api(config={"llm_server": {"auto_start": False}})
         api.start(web=False, local=True)
         self.assertEqual(self.server.ensured, 0)
+
+    def test_an_app_only_install_waits_for_a_server_elsewhere(self):
+        # Installed without the LLM server: it runs on another computer, so
+        # there is nothing to start and no error to show.
+        api = self.make_api(server=FakeServer(command=None))
+        state = api.get_state()
+        self.assertEqual((state["server_here"], state["auto_start"]), (False, False))
+        result = api.start(web=False, local=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.server.ensured, 0)
+        self.assertEqual(self.events, ["local", "close"])
 
     def test_a_second_start_does_not_serve_twice(self):
         api = self.make_api()

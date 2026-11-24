@@ -99,6 +99,6 @@ Load the matching skill before working in that area:
 python -m unittest discover -s tests
 ```
 
-661 tests (30 skipped without `openai`), no network required.
+664 tests (30 skipped without `openai`), no network required.
 `tests/test_end_to_end.py` starts the real server process against a temporary
 queue — if it passes, a fresh clone works.

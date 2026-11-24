@@ -428,7 +428,7 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-661 tests (30 skipped where `openai` is not installed, plus a few
+664 tests (30 skipped where `openai` is not installed, plus a few
 POSIX-only cases on Windows), standard library only, no network access
 required.
 
@@ -479,6 +479,15 @@ installer also needs [NSIS](https://nsis.sourceforge.io) (`makensis.exe`).
   uninstalling asks before deleting chats. It installs to
   `%LOCALAPPDATA%\Programs\BOBI` because BOBI writes beside itself (its
   config, `queue\`, `history\`), which Program Files would not allow.
+- **The installer asks what to install**: **BOBI app (agent)**, **LLM
+  server**, or both (the default). For one computer, take both. For two,
+  install the app on the computer you work on and the server on the other,
+  and point both `config.json` files at one shared queue folder. An app
+  installed without a server does not try to start one; its launcher shows
+  "not installed here" and waits for the other computer's server heartbeat.
+  On a reinstall the page starts with what is already installed; unticking
+  something already there leaves it in place. Scripted installs:
+  `BOBI-Setup.exe /S /COMPONENTS=app|server|both`.
 - **Deployment layout:** each `config.json` points at `../queue` and
   `../history`, so `app\` and `server\` must sit side by side with those two
   folders -- exactly what `dist/BOBI/` and the installer lay out. A one-file
@@ -572,7 +581,7 @@ queue/                Folder-based message queue
 packaging/            build.py (all three builds) and installer.nsi (NSIS)
 dist/, build/         Build output and scratch (gitignored; see "Packaging")
 history/              Session history (one JSON file per session)
-tests/                661 tests
+tests/                664 tests
 .vscode/tasks.json    Build tasks: one-file, folder, installer
 .github/skills/       Implementation contracts (message shapes, queue rules,
                       LLM adapter, block rendering, packaging, planning)

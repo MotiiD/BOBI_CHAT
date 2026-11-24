@@ -36,9 +36,11 @@ const LLM_LABELS = {
 function showLlm(state) {
   let [dot, text] = LLM_LABELS[state.llm_server] || [
     "dot dot-offline",
-    state.auto_start
-      ? "LLM server: not running — Start will launch it"
-      : "LLM server: not running",
+    state.server_here === false
+      ? "LLM server: not installed here — waiting for the one on your network"
+      : state.auto_start
+        ? "LLM server: not running — Start will launch it"
+        : "LLM server: not running",
   ];
   $("llm-dot").className = dot;
   $("llm-text").textContent = text;
