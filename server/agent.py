@@ -72,7 +72,7 @@ Paths are relative to that folder.
 
 When you are done, answer briefly: what you found or changed, and anything the user should do next.
 
-Lines in [square brackets] at the end of your earlier replies were added by the app to record which tools you used. Do not write such lines yourself."""
+Lines in [square brackets] at the end of your earlier replies were added by the app: which tools you used, or that the user stopped a request before it was finished. Do not write such lines yourself. A stopped request is over: answer the user's newest message, and do not go back to the stopped work unless they ask."""
 
 
 def settings(config):
@@ -173,9 +173,12 @@ def _resolve_model(config, name):
 def _start(request, store, client, config, session_id, on_step):
     # A new message abandons any turn that was waiting on the app: its calls
     # were never answered, and its scratch never reaches the stored
-    # conversation.
+    # conversation. What does reach it is the fact that the turn was left
+    # unfinished -- see _record_unfinished.
+    unfinished = _load_checkpoint(store, session_id)
     _discard_checkpoint(store, session_id)
     context = store.load(session_id)
+    _record_unfinished(store, context, unfinished)
 
     # Stored before anything that can fail -- as in Chat -- so a failure
     # leaves the context where an LLM failure would: the edit unwound, the
@@ -207,6 +210,31 @@ def _start(request, store, client, config, session_id, on_step):
         "shortened": shortened,
     }
     return _loop(state, request, store, client, config, session_id, context, on_step)
+
+
+def _record_unfinished(store, context, state):
+    """Close a Code turn the user left before it finished.
+
+    The app's Stop -- or simply sending a new message while tools are still
+    running or a card is open -- never reaches the server: the app just stops
+    waiting. Without this, context window 2 would hold the old question with
+    no answer after it, and the model, seeing it still open, carries on
+    working on it under the new message. So the turn gets an app-written
+    assistant line saying it was stopped, and what had already been done
+    (files may have been changed), tagged with that turn's request_id so an
+    edit or Retry of it removes the line along with it.
+    """
+    if not state or not state.get("turn_id"):
+        return
+    messages = context.get("messages") or []
+    last = messages[-1] if messages else None
+    if not last or last.get("role") != "user" or last.get("request_id") != state["turn_id"]:
+        return                         # answered, edited away, or evicted
+    note = "[Stopped by the user before this request was finished."
+    if state.get("used"):
+        note += " Tools that had already run: " + "; ".join(state["used"]) + "."
+    note += " Do not continue it unless the user asks.]"
+    store.append(context, "assistant", note, state["turn_id"])
 
 
 def _results_by_id(request):

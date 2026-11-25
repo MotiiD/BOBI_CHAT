@@ -285,12 +285,45 @@ class TestToolCalls(AgentTestCase):
         self.ask(client)
         result = self.handle(self.request("never mind", request_id="r5"), client)
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(self.stored(), [("user", "fix it"), ("user", "never mind"),
-                                         ("assistant", "Something else.")])
+        # The abandoned calls never reach the stored conversation -- but the
+        # fact that the turn was stopped does, so the model does not pick
+        # the old question up again under the new one.
+        stored = self.stored()
+        self.assertEqual([r for r, _ in stored], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(stored[0], ("user", "fix it"))
+        self.assertIn("Stopped by the user", stored[1][1])
+        self.assertNotIn("Tools that had already run", stored[1][1])
+        self.assertEqual(stored[2:], [("user", "never mind"), ("assistant", "Something else.")])
+        # The model saw it closed, right before the new question.
+        sent = client.calls[1]["messages"]
+        self.assertIn("Stopped by the user", sent[-2]["content"])
+        self.assertEqual(sent[-1]["content"], "never mind")
         # The app's late results for the abandoned turn are refused.
         late = self.handle(self.request(prompt="", request_id="r6", resume_of="r1",
                                         tool_results=[{"call_id": "c1", "output": "ok"}]), client)
         self.assertEqual(late["status"], "error")
+
+    def test_a_stopped_turn_says_what_had_already_run(self):
+        client = ScriptedClient(reply(call("list_dir", "a")),
+                                reply(call("write_file", "b", path="x", content="1")),
+                                reply(text="ok"))
+        first = self.ask(client)
+        self.results(client, first, {"a": "files"})          # list_dir ran; now waiting on b
+        self.handle(self.request("stop that", request_id="r9"), client)
+        note = self.stored()[1][1]
+        self.assertIn("Tools that had already run: did a.", note)
+
+    def test_editing_the_stopped_turn_removes_the_note_too(self):
+        client = ScriptedClient(reply(call("list_dir")), reply(text="new answer"))
+        self.ask(client)
+        self.handle(self.request("better wording", request_id="r2", edit_of="r1"), client)
+        self.assertEqual(self.stored(), [("user", "better wording"), ("assistant", "new answer")])
+
+    def test_a_finished_turn_gets_no_note(self):
+        client = ScriptedClient(reply(text="done"), reply(text="next"))
+        self.handle(self.request(), client)
+        self.handle(self.request("again", request_id="r2"), client)
+        self.assertNotIn("Stopped", json.dumps(self.stored()))
 
     def test_the_checkpoint_survives_a_server_restart(self):
         client = ScriptedClient(reply(call("list_dir")), reply(text="ok"))

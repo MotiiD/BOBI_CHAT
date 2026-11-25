@@ -13,7 +13,7 @@ states what "done" means and how to prove it.
 ## 0. Orientation — do this first, it is 15 minutes
 
 ```
-python -m unittest discover -s tests      # 664 tests (30 skipped), must be green before you touch anything
+python -m unittest discover -s tests      # 667 tests (30 skipped), must be green before you touch anything
 python server/main.py                     # terminal 1
 python app/main.py                        # terminal 2  (needs: pip install pywebview)
 ```
@@ -947,7 +947,7 @@ As built:
 
 **Done:** `tests/test_code_runner.py` (new), `tests/test_agent.py`
 (rewritten), and updates to `test_code_mode.py`, `test_tools.py`,
-`test_blocks.py` and `test_end_to_end.py`. Suite: **664 run, OK (30 skipped)**.
+`test_blocks.py` and `test_end_to_end.py`. Suite: **667 run, OK (30 skipped)**.
 
 **Out of scope for v2:** images/PDF, Code mode over the web, streaming,
 git integration, "always allow" per tool.
@@ -971,7 +971,7 @@ git integration, "always allow" per tool.
 - [ ] Task 3 — real summarization on eviction.
 - [ ] Task 5 — cap prompt length.
 - [ ] Task 7 — sweep responses for dead clients *(optional)*.
-- [x] `python -m unittest discover -s tests` green (664 tests, 30 skipped).
+- [x] `python -m unittest discover -s tests` green (667 tests, 30 skipped).
 - [x] Web mode driven for real: two profiles, separate histories, separate
       `client_id`s in the queue, neither seeing the other's chats.
 - [x] Two terminals, real model, a multi-turn conversation that demonstrably

@@ -428,7 +428,7 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-664 tests (30 skipped where `openai` is not installed, plus a few
+667 tests (30 skipped where `openai` is not installed, plus a few
 POSIX-only cases on Windows), standard library only, no network access
 required.
 
@@ -581,7 +581,7 @@ queue/                Folder-based message queue
 packaging/            build.py (all three builds) and installer.nsi (NSIS)
 dist/, build/         Build output and scratch (gitignored; see "Packaging")
 history/              Session history (one JSON file per session)
-tests/                664 tests
+tests/                667 tests
 .vscode/tasks.json    Build tasks: one-file, folder, installer
 .github/skills/       Implementation contracts (message shapes, queue rules,
                       LLM adapter, block rendering, packaging, planning)

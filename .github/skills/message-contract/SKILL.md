@@ -207,6 +207,15 @@ one loop serving every queue, so each round is a response and a request
    batch, or a checkpoint already gone. A new ordinary message in the session
    abandons the waiting turn on both sides.
 
+5. **Stop never reaches the server**; the app just stops waiting and running
+   tools. So when the next message finds a checkpoint (a turn still waiting
+   on the app), the server closes that turn in context window 2 with an
+   app-written assistant line: `[Stopped by the user before this request was
+   finished. Tools that had already run: ... Do not continue it unless the
+   user asks.]` (`agent._record_unfinished`, tagged with the stopped turn's
+   request_id so an edit or Retry of it removes the line too). Without it the
+   model saw the old question still unanswered and went back to it.
+
 On the app side the batch lives on the `tool_calls` bot message itself while
 it runs (`tool_calls`, `tool_results`, `pending_card`, `batch_folder` — saved
 with the transcript, never sent to the page), with `status` `"tool_calls"`
