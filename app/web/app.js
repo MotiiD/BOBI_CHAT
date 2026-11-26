@@ -429,12 +429,12 @@ function autoDir(node) {
   return node;
 }
 
-function renderBlock(block, message) {
+function renderBlock(block, message, index) {
   const content = block.content !== undefined ? block.content : (block.text || "");
 
   switch (block.type) {
     case "tool":
-      return renderToolStep(block);
+      return renderToolStep(block, message, index);
 
     case "approval":
       return renderApproval(block, message);
@@ -514,10 +514,22 @@ function renderList(block) {
 
 /* ── Code: tool steps and approval cards ─────────────────── */
 
+/* Which tool steps the user opened. The chat is redrawn on every update while
+ * tools run, and a fresh <details> starts closed -- so without this, an
+ * opened step snapped shut a second later and its output could not be read. */
+const openSteps = new Set();
+
+function stepKey(block, message, index) {
+  return `${(message && message.request_id) || ""}|${block.call_id || index}`;
+}
+
 /* One step the model took. A one-line summary, and -- when the tool said
  * anything -- its output folded away underneath. <details> does the folding,
- * so it opens with the keyboard and needs no script. */
-function renderToolStep(block) {
+ * so it opens with the keyboard and needs no script. A command that is still
+ * running shows its output as it comes, with a button to stop it. */
+function renderToolStep(block, message, index) {
+  if (block.running) return renderRunningStep(block, message);
+
   const ok = block.ok !== false;
   const hasOutput = Boolean(block.output);
   const step = el(hasOutput ? "details" : "div", "tool-step" + (ok ? "" : " is-failed"));
@@ -530,7 +542,45 @@ function renderToolStep(block) {
     const pre = el("pre", "tool-output");
     pre.append(el("code", null, block.output));
     step.append(pre);
+    const key = stepKey(block, message, index);
+    step.open = openSteps.has(key);
+    step.addEventListener("toggle", () => {
+      if (step.open) openSteps.add(key);
+      else openSteps.delete(key);
+    });
   }
+  return step;
+}
+
+function renderRunningStep(block, message) {
+  const step = el("div", "tool-step is-running");
+  const head = el("div", "tool-head");
+  head.append(el("span", "tool-mark tool-spinner", ""));
+  head.append(el("span", "tool-name", block.name || "tool"));
+  head.append(autoDir(el("span", "tool-summary", block.content || "Running…")));
+
+  if (window.pywebview.api.stop_command && message && message.request_id) {
+    const stop = el("button", "btn-quiet tool-stop", "Stop");
+    stop.type = "button";
+    stop.title = "Stop this command now. What it printed goes to the model, which carries on.";
+    stop.addEventListener("click", async () => {
+      stop.disabled = true;
+      stop.textContent = "Stopping…";
+      const stopped = await window.pywebview.api.stop_command(message.request_id);
+      if (!stopped) {
+        stop.disabled = false;
+        stop.textContent = "Stop";
+      }
+    });
+    head.append(stop);
+  }
+  step.append(head);
+
+  const pre = el("pre", "tool-output tool-live");
+  pre.append(el("code", null, block.output || "(no output yet)"));
+  step.append(pre);
+  // The newest output is at the bottom; keep it in view.
+  requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
   return step;
 }
 
@@ -944,7 +994,7 @@ function botTurn(message) {
   const list = message.blocks && message.blocks.length
     ? message.blocks
     : [{ type: "text", content: message.text || "" }];
-  for (const block of list) blocks.append(renderBlock(block, message));
+  list.forEach((block, index) => blocks.append(renderBlock(block, message, index)));
   turn.append(blocks);
 
   const foot = el("div", "turn-foot");

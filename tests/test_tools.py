@@ -524,6 +524,70 @@ class TestEditFile(ToolsTestCase):
         self.assertFalse(self.call("edit_file", path="nope.txt", old_text="a", new_text="b").ok)
         self.assertFalse(self.call("edit_file", path="README.md", old_text="", new_text="b").ok)
 
+    # The owner's report: "old_text was not found" again and again, until the
+    # step limit. These are the usual ways a model's old_text is off.
+
+    CODE = "def main():\n    total = 0\n    for x in items:  \n        total += x\n    return total\n"
+
+    def test_line_numbers_copied_from_read_file_are_ignored(self):
+        self.write("calc.py", self.CODE)
+        listing = self.call("read_file", path="calc.py").output
+        numbered = "\n".join(listing.splitlines()[2:4])          # "2  total = 0" ...
+        self.assertTrue(numbered.lstrip().startswith("2"))
+        result = self.call("edit_file", path="calc.py", old_text=numbered,
+                           new_text="2      total = 10\n3      for x in items:")
+        self.assertTrue(result.ok, result.output)
+        self.assertIn("    total = 10\n    for x in items:\n", self.read("calc.py"))
+        self.assertNotIn("2  ", self.read("calc.py"))
+
+    def test_trailing_spaces_do_not_matter(self):
+        self.write("calc.py", self.CODE)
+        result = self.call("edit_file", path="calc.py",
+                           old_text="    for x in items:\n        total += x",
+                           new_text="    for x in items:\n        total += 2 * x")
+        self.assertTrue(result.ok, result.output)
+        self.assertIn("total += 2 * x", self.read("calc.py"))
+
+    def test_a_block_indented_differently_is_found_and_keeps_the_files_indent(self):
+        self.write("calc.py", self.CODE)
+        result = self.call("edit_file", path="calc.py",
+                           old_text="for x in items:\n    total += x",
+                           new_text="for x in items:\n    total += x\n    print(x)")
+        self.assertTrue(result.ok, result.output)
+        self.assertIn("    for x in items:\n        total += x\n        print(x)\n    return total",
+                      self.read("calc.py"))
+
+    def test_loose_matching_still_needs_one_place(self):
+        self.write("two.py", "if a:\n    go()\nif b:\n        go()\n")
+        result = self.call("edit_file", path="two.py", old_text="go()", new_text="stop()")
+        self.assertFalse(result.ok)
+        self.assertIn("2 times", result.output)
+
+    def test_numbers_are_only_stripped_when_they_count_up(self):
+        # Data that happens to start with numbers is not read_file output.
+        self.write("data.txt", "5  apples\n9  pears\n")
+        result = self.call("edit_file", path="data.txt", old_text="5  apples\n7  pears", new_text="x")
+        self.assertFalse(result.ok)
+        self.assertEqual(self.read("data.txt"), "5  apples\n9  pears\n")
+
+    def test_not_found_shows_the_closest_text(self):
+        self.write("calc.py", self.CODE)
+        result = self.call("edit_file", path="calc.py",
+                           old_text="    for item in items:\n        total += item", new_text="x")
+        self.assertFalse(result.ok)
+        self.assertIn("closest text in the file", result.output)
+        self.assertIn("    for x in items:", result.output)
+        self.assertIn("write_file", result.output)
+
+    def test_the_card_shows_the_loose_match_exactly(self):
+        self.write("calc.py", self.CODE)
+        args = {"path": "calc.py", "old_text": "1  def main():", "new_text": "1  def run():"}
+        card = tools.preview(self.ws, "edit_file", args)
+        self.assertEqual(card["kind"], "diff", card)
+        self.assertIn("+def run():", card["body"])
+        self.assertTrue(tools.run_approved(self.ws, "edit_file", args, card).ok)
+        self.assertTrue(self.read("calc.py").startswith("def run():\n"))
+
     def test_a_non_utf8_file_is_refused_not_mangled(self):
         # Review M3: decoding with errors="replace" and writing back would
         # turn every Cyrillic byte into U+FFFD, far from the diffed lines.
@@ -641,6 +705,30 @@ class TestRunCommand(ToolsTestCase):
         with mock.patch.dict(os.environ, {"COMPANY_LLM": "abc"}):
             self.assertNotIn("COMPANY_LLM", ws.environment())
 
+    @unittest.skipUnless(WINDOWS, "PATH from the registry is Windows only")
+    def test_path_added_after_bobi_started_is_seen(self):
+        # The owner's report: Python added to PATH worked in a new cmd, not in
+        # BOBI's commands -- BOBI still had the PATH it was started with.
+        def registry(root, subkey):
+            return [r"C:\System32"] if "Session Manager" in subkey else [r"C:\NewPython", r"C:\Venv"]
+
+        with mock.patch.object(tools, "_registry_path", side_effect=registry):
+            merged = tools.current_windows_path(r"C:\Venv;C:\System32;C:\OnlyMine")
+        # The order a new cmd gets -- system, then user -- then what only this
+        # process had; nothing twice.
+        self.assertEqual(merged.split(";"), [r"C:\System32", r"C:\NewPython", r"C:\Venv", r"C:\OnlyMine"])
+
+    @unittest.skipUnless(WINDOWS, "PATH from the registry is Windows only")
+    def test_commands_get_the_fresh_path(self):
+        with mock.patch.object(tools, "current_windows_path", return_value=r"C:\Fresh"):
+            env = self.ws.environment()
+        self.assertEqual([v for k, v in env.items() if k.upper() == "PATH"], [r"C:\Fresh"])
+
+    @unittest.skipUnless(WINDOWS, "PATH from the registry is Windows only")
+    def test_no_registry_keeps_the_process_path(self):
+        with mock.patch.object(tools, "_registry_path", return_value=[]):
+            self.assertEqual(tools.current_windows_path(r"C:\A;C:\B"), r"C:\A;C:\B")
+
     def test_output_is_capped(self):
         command = f'"{sys.executable}" -c "print(\'x\' * 100000)"'
         output = self.call("run_command", command=command).output
@@ -668,9 +756,49 @@ class TestRunCommand(ToolsTestCase):
         self.assertFalse(os.path.exists(marker), "the background process outlived the command")
 
     def test_huge_output_is_not_all_kept(self):
-        command = f'"{sys.executable}" -c "import sys; [sys.stdout.write(\'x\' * 1000000) for _ in range(20)]"'
+        command = (f'"{sys.executable}" -c "import sys; [sys.stdout.write(\'x\' * 1000000) for _ in range(20)];'
+                   f' print(); print(\'THE ERROR AT THE END\')"')
         result = self.call("run_command", command=command, timeout=60)
         self.assertIn("bytes of output were not kept", result.output)
+        # The end is what matters -- it is where an error is printed.
+        self.assertIn("THE ERROR AT THE END", result.output)
+        self.assertLessEqual(len(result.output), tools.MAX_OUTPUT_CHARS + 200)
+
+    def test_a_long_output_keeps_its_last_lines(self):
+        command = (f'"{sys.executable}" -c "[print(\'line\', i) for i in range(5000)];'
+                   f' print(\'Traceback: boom\')"')
+        output = self.call("run_command", command=command).output
+        self.assertIn("Traceback: boom", output)
+        self.assertIn("output cut", output)
+
+    def test_stop_ends_a_command_and_keeps_what_it_printed(self):
+        import threading as _threading
+
+        stop = _threading.Event()
+        seen = []
+
+        def on_output(text):
+            seen.append(text)
+            if "ready" in text:
+                stop.set()
+
+        script = "import time, sys; print('ready'); print('Error: it broke'); sys.stdout.flush(); time.sleep(60)"
+        card = tools.preview(self.ws, "run_command", {"command": f'"{sys.executable}" -c "{script}"'})
+        started = time.monotonic()
+        result = tools.run_approved(self.ws, "run_command",
+                                    {"command": f'"{sys.executable}" -c "{script}"'}, card,
+                                    on_output=on_output, stop=stop)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertFalse(result.ok)
+        self.assertIn("The user stopped the command", result.output)
+        self.assertIn("Error: it broke", result.output)
+        self.assertIn("stopped by you", result.summary)
+        self.assertTrue(seen)
+
+    def test_the_model_cannot_pass_the_apps_hooks(self):
+        result = self.call("run_command", command="echo hi", stop="x")
+        self.assertFalse(result.ok)
+        self.assertIn("Unknown argument", result.output)
 
     @unittest.skipUnless(WINDOWS, "cmd.exe search order")
     def test_a_program_in_the_workspace_does_not_shadow_the_real_one(self):

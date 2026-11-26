@@ -770,6 +770,28 @@ summary.tool-head::after {
 }
 .tool-output code { font-family: var(--mono); font-size: 12px; line-height: 1.55; white-space: pre; }
 
+/* A command still running: open, with its output arriving live, a spinning
+   mark, and a Stop button at the end of the line. */
+.tool-step.is-running .tool-head { color: var(--text); }
+.tool-step.is-running .tool-mark { background: var(--tint-info); }
+.tool-spinner::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--info);
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: tool-spin 0.9s linear infinite;
+}
+@keyframes tool-spin { to { transform: rotate(360deg); } }
+.tool-stop {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  padding: 2px 10px;
+  font-size: 12px;
+}
+.tool-live { margin-top: 2px; }
+
 /* ── Code: approval cards ──────────────────────────────────── */
 
 /* A change waiting on the user: the warning hue, like a warning box, because

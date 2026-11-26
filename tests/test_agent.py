@@ -342,26 +342,68 @@ class TestToolCalls(AgentTestCase):
 
 class TestFailures(AgentTestCase):
     def test_a_failed_call_stores_no_assistant_turn(self):
-        client = ScriptedClient(reply(call("read_file", path="app.py")), LLMError("network", "down"))
-        paused = self.ask(client)
-        result = self.results(client, paused, {"c1": "text"})
+        client = ScriptedClient(LLMError("network", "down"))
+        result = self.handle(self.request(), client)
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["blocks"][-1]["style"], "error")
         self.assertEqual(self.stored(), [("user", "fix it")])
         self.assertFalse(self.checkpoint())
 
-    def test_the_step_limit(self):
-        client = ScriptedClient(*[reply(call("list_dir", f"c{i}")) for i in range(10)])
+    def test_a_failure_after_tools_ran_records_what_they_did(self):
+        # Review of the owner's report: after an error mid-turn, the next
+        # turn's model knew nothing of the files it had already changed.
+        client = ScriptedClient(reply(call("read_file", path="app.py")), LLMError("network", "down"))
+        paused = self.ask(client)
+        result = self.results(client, paused, {"c1": "text"})
+        self.assertEqual(result["status"], "error")
+        stored = self.stored()
+        self.assertEqual([r for r, _ in stored], ["user", "assistant"])
+        self.assertIn("stopped with an error", stored[1][1])
+        self.assertIn("did c1", stored[1][1])
+        self.assertFalse(self.checkpoint())
+        # Retry (edit_of the failed turn) removes the note with the turn.
+        self.handle(self.request("fix it", request_id="r3", edit_of="r1"),
+                    ScriptedClient(reply(text="done")))
+        self.assertEqual(self.stored(), [("user", "fix it"), ("assistant", "done")])
+
+    def test_failures_are_logged_to_the_server_log(self):
+        self.config["log_path"] = os.path.join(self.tmpdir, "server.log")
+        self.handle(self.request(), ScriptedClient(LLMError("auth", "bad key")))
+        with open(self.config["log_path"], encoding="utf-8") as f:
+            self.assertIn("[auth]", f.read())
+
+    def test_an_empty_reply_is_asked_again_once(self):
+        client = ScriptedClient(reply(), reply(text="Here it is."))
+        result = self.handle(self.request(), client)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["blocks"][0]["content"], "Here it is.")
+        self.assertIn("last reply was empty", client.calls[1]["messages"][-1]["content"])
+
+    def test_two_empty_replies_are_an_error(self):
+        result = self.handle(self.request(), ScriptedClient(reply(), reply()))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("empty reply", result["blocks"][-1]["content"])
+
+    def test_the_step_limit_ends_with_a_summary(self):
+        script = [reply(call("list_dir", f"c{i}")) for i in range(6)]
+        script.append(reply(text="Listed things; the rest is left."))
+        client = ScriptedClient(*script)
         result = self.ask(client)
         for i in range(10):
             if result["status"] != "tool_calls":
                 break
             result = {**self.results(client, result, {f"c{i}": ""}, request_id=f"n{i}"),
                       "request_id": f"n{i}"}
-        self.assertEqual(result["status"], "error")
-        self.assertIn("Stopped after 6 steps", result["blocks"][-1]["content"])
-        self.assertEqual(len(client.calls), 6)
-        self.assertEqual(self.stored(), [("user", "fix it")])
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(client.calls), 7)
+        last = client.calls[-1]["messages"][-1]
+        self.assertEqual(last["role"], "user")
+        self.assertIn("Step limit reached", last["content"])
+        text = result["blocks"][0]["content"]
+        self.assertIn("Listed things", text)
+        # It is stored, so the next turn knows how far this one got.
+        self.assertIn("step limit", self.stored()[-1][1])
+        self.assertFalse(self.checkpoint())
 
     def test_an_edit_unwinds_like_chat(self):
         self.handle(self.request("old wording", request_id="t"), ScriptedClient(reply(text="old answer")))

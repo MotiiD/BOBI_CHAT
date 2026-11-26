@@ -164,7 +164,14 @@ of its logic.
   running a command waits for your **Allow** (it shows you the exact diff or
   command first). The tools run in the app, on this computer, so the LLM
   server can be on another one: it relays the model's calls and never sees
-  the folder's path, only its name. Settings live under `agent` in
+  the folder's path, only its name. A command shows its output live while it
+  runs, with a **Stop** button that ends it at once (the model gets what it
+  printed, and carries on); the Stop under the message box ends the whole
+  turn, the running command included. Commands see PATH as a new Command
+  Prompt would -- a program installed after BOBI started is found. At the step
+  limit the model sums up what it did instead of failing, and a turn that
+  ends early (Stop, an error) leaves a note in the model's memory of what had
+  already run. Settings live under `agent` in
   `server/config.json`: `max_steps` (25), `budget_tokens` (64000) and an
   optional `system_prompt` (`{folder}`, `{os}` and `{shell}` are filled in
   from the app's computer).
@@ -428,7 +435,7 @@ maps them to elements.
 python -m unittest discover -s tests -v
 ```
 
-667 tests (30 skipped where `openai` is not installed, plus a few
+688 tests (30 skipped where `openai` is not installed, plus a few
 POSIX-only cases on Windows), standard library only, no network access
 required.
 
@@ -581,7 +588,7 @@ queue/                Folder-based message queue
 packaging/            build.py (all three builds) and installer.nsi (NSIS)
 dist/, build/         Build output and scratch (gitignored; see "Packaging")
 history/              Session history (one JSON file per session)
-tests/                667 tests
+tests/                688 tests
 .vscode/tasks.json    Build tasks: one-file, folder, installer
 .github/skills/       Implementation contracts (message shapes, queue rules,
                       LLM adapter, block rendering, packaging, planning)

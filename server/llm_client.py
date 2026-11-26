@@ -74,6 +74,10 @@ class LLMError(Exception):
         "rate_limit": "The language model is busy right now. Please try again in a moment.",
         "server": "The language model reported an error. Please try again.",
         "bad_response": "The language model returned something we could not read.",
+        # Neither text nor a tool call -- Gemini's thinking models do this
+        # when their hidden reasoning uses up llm.max_tokens.
+        "empty_reply": "The language model sent an empty reply. Please try again; "
+                       "if it keeps happening, raise llm.max_tokens in the server's config.json.",
         "request": "The language model rejected the request. Check the server log.",
         "refused": "The language model declined to answer that.",
     }
@@ -755,7 +759,7 @@ def parse_reply(message):
     for one) and reject the next request if those do not come back. Only a
     missing id is filled in, so the result can name the call it answers.
 
-    Raises LLMError("bad_response") for a message with neither text nor tool
+    Raises LLMError("empty_reply") for a message with neither text nor tool
     calls -- returning that would store an empty assistant turn.
     """
     if not isinstance(message, dict):
@@ -785,7 +789,7 @@ def parse_reply(message):
         echoed.append(raw)
 
     if not calls and not text.strip():
-        raise LLMError("bad_response", "empty reply: no text and no tool calls")
+        raise LLMError("empty_reply", "empty reply: no text and no tool calls")
 
     assistant = {"role": "assistant", "content": text or None}
     if echoed:

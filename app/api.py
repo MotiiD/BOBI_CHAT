@@ -139,6 +139,16 @@ def _page_message(message):
     return copy
 
 
+def _settle_running(message):
+    """A command step still marked running in a batch that is over: it was
+    stopped, and must not spin on the page for ever."""
+    for block in message.get("blocks") or []:
+        if block.get("running"):
+            block.pop("running", None)
+            block["ok"] = False
+            block["content"] = (block.get("content") or "Running").replace("Running", "Stopped", 1)
+
+
 class StagedFiles:
     """Files between "attach" and "send", for every Api in the process.
 
@@ -748,6 +758,9 @@ class Api:
                     earlier["abandoned"] = True
                     for field in _BATCH_FIELDS:
                         earlier.pop(field, None)
+                    _settle_running(earlier)
+                    if self._runner is not None:
+                        self._runner.stop_command(session_id, earlier["request_id"])
 
         message = {
             "role": "user",
@@ -931,13 +944,16 @@ class Api:
         self._timeouts.pop(request_id, None)
 
         # Stop during a Code batch: the tools are running HERE, so this is
-        # where it stops. A step already running finishes; nothing after it
-        # runs, and no results go back.
+        # where it stops -- a command that is running is ended too -- and no
+        # results go back.
         if running is not None and running.get("status") in ("tool_calls", "needs_approval"):
             running["abandoned"] = True
             running["status"] = "cancelled"
             for field in _BATCH_FIELDS:
                 running.pop(field, None)
+            _settle_running(running)
+            if self._runner is not None:
+                self._runner.stop_command(session_id, request_id)
             running["blocks"].append({"type": "box", "content": "Stopped.", "style": "info"})
             session["updated_at"] = self._now()
             self._save_session(session_id)
@@ -1114,8 +1130,23 @@ class Api:
         message["status"] = "error"
         for field in _BATCH_FIELDS:
             message.pop(field, None)
+        _settle_running(message)
         message["blocks"].append({"type": "box", "content": text, "style": "error"})
         self._changed(session, message, pending=None)
+
+    @_locked
+    def stop_command(self, request_id):
+        """The Stop button on a running command: end that command now. Its
+        output so far goes to the model and the batch carries on -- unlike
+        the composer's Stop, which ends the whole turn. True if a command
+        was running."""
+        if self._runner is None:
+            return False
+        for session in self._sessions.values():
+            message = self._find_bot(session, request_id)
+            if message is not None:
+                return self._runner.stop_command(session["session_id"], request_id)
+        return False
 
     def _tool_batch_failed(self, session_id, request_id):
         """The worker hit a bug of its own: end the batch in words, so the

@@ -216,6 +216,16 @@ one loop serving every queue, so each round is a response and a request
    request_id so an edit or Retry of it removes the line too). Without it the
    model saw the old question still unanswered and went back to it.
 
+6. **A turn that fails or runs out of steps** is closed the same way. An LLM
+   failure after tools ran stores `[This request stopped with an error before
+   it was finished. Tools that had already run: ...]` (the error text itself
+   never is -- the standing rule). At `agent.max_steps` the server makes one
+   last call asking for a summary without tools, and the turn ends `ok` with
+   that answer plus a `[Stopped after N steps -- the step limit ...]` line.
+   An empty reply (`empty_reply`) is asked again once with a nudge first.
+   Every Code LLM failure is also written to `server.log`: a server the app
+   started has no console.
+
 On the app side the batch lives on the `tool_calls` bot message itself while
 it runs (`tool_calls`, `tool_results`, `pending_card`, `batch_folder` — saved
 with the transcript, never sent to the page), with `status` `"tool_calls"`

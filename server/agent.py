@@ -27,6 +27,7 @@ turn ends. A failed LLM call stores no assistant turn, as in Chat.
 import json
 import os
 import sys
+from datetime import datetime, timezone
 
 import attachments
 import blocks
@@ -65,6 +66,7 @@ Every reply you send is a slow round trip: it can take half a minute before you 
 - Look around in one go: list_dir with depth 2 or 3 the first time instead of one level per reply, and search before you open files one by one.
 - Read files whole (the default is fine); do not page through them in small pieces.
 - Put related commands in one run_command, chained with && (for example: build && run the tests), instead of one command per reply. Do not run a command just to look at something a tool already told you.
+- Give run_command a timeout that fits the command: 15-30 seconds for a quick script or a single test file, more only for a real build or a full test suite. A command that never ends on its own -- a server, a file watcher, a program with a window -- only ever runs until its timeout, so do not start one.
 - Make every edit a change needs in the same reply: one edit_file call per change, all together. Use edit_file for existing files and keep each change minimal; read a file before you edit it, but do not read it again just to check -- the tool's result tells you whether it worked.
 - Do not send a reply that only says what you are about to do. Either call the tools, or give the answer.
 
@@ -290,30 +292,49 @@ def _resume(request, store, client, config, session_id, on_step):
 
 # -- The loop --
 
+EMPTY_REPLY_NUDGE = (
+    "[Your last reply was empty: no text and no tool call. Continue the task: "
+    "call the tools you need, or answer the user.]"
+)
+
+STEP_LIMIT_NUDGE = (
+    "[Step limit reached: you cannot call any more tools in this request. Reply now "
+    "WITHOUT calling a tool: tell the user briefly what you did, what is left to do, "
+    "and anything that failed. They can ask you to continue.]"
+)
+
+
+def _log(config, message):
+    """Into server.log as well as the console: a server started by the app
+    runs without a console, so a print alone is lost."""
+    print(f"  {message}")
+    path = config.get("log_path") if isinstance(config, dict) else None
+    if not path:
+        return
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"[{stamp}] {message}\n")
+    except OSError:
+        pass
+
+
 def _loop(state, request, store, client, config, session_id, context, on_step):
     limits = settings(config)
     definitions = tool_specs.definitions()
 
     if state["steps"] >= limits["max_steps"]:
-        _discard_checkpoint(store, session_id)
-        return _error(
-            store, context,
-            f"Stopped after {limits['max_steps']} steps without a final answer. "
-            "Try again with a smaller task.",
-        )
+        return _wrap_up(state, request, store, client, config, session_id, context,
+                        on_step, limits, definitions)
 
     if on_step:
         on_step()
     messages = _fit(store.to_llm_messages(context), state["scratch"], definitions,
                     limits["budget_tokens"] - store.reserve_output_tokens)
     try:
-        reply = client.complete_with_tools(messages, definitions, state["model"])
+        reply = _ask(client, messages, definitions, state["model"], config, request)
     except LLMError as error:
-        # The user turn stays (it was saved when the turn began); nothing the
-        # model "said" is stored, exactly as in Chat.
-        _discard_checkpoint(store, session_id)
-        print(f"  LLM call failed [{error.kind}] -- {error}")
-        return _error(store, context, error.user_message())
+        return _failed(state, store, session_id, context, config, request, error)
 
     state["steps"] += 1
     state["scratch"].append(reply["assistant_message"])
@@ -333,6 +354,65 @@ def _loop(state, request, store, client, config, session_id, context, on_step):
         "tool_calls": state["pending"],
         "usage": _usage(store, context),
     }
+
+
+def _ask(client, messages, definitions, model, config, request):
+    """One model call. An empty reply -- neither text nor a tool call, which
+    some models send now and then mid-task -- is asked again once, with a
+    nudge, before it counts as a failure."""
+    try:
+        return client.complete_with_tools(messages, definitions, model)
+    except LLMError as error:
+        if error.kind != "empty_reply":
+            raise
+        _log(config, f"Empty reply for request {request.get('request_id', '?')[:8]}; asking again")
+    nudged = messages + [{"role": "user", "content": EMPTY_REPLY_NUDGE}]
+    return client.complete_with_tools(nudged, definitions, model)
+
+
+def _failed(state, store, session_id, context, config, request, error):
+    """The model could not be asked. Nothing it "said" is stored, as in Chat
+    -- but if tools already ran in this turn, the context records which: the
+    files may have changed, and without that line the next turn's model
+    would know nothing about it."""
+    _discard_checkpoint(store, session_id)
+    _log(config, f"LLM call failed for request {request.get('request_id', '?')[:8]} "
+                 f"[{error.kind}] -- {error}")
+    if state["used"]:
+        store.append(
+            context, "assistant",
+            "[This request stopped with an error before it was finished. Tools that had "
+            "already run: " + "; ".join(state["used"]) + ". Do not continue it unless the "
+            "user asks.]",
+            state["turn_id"],
+        )
+        store.save(context)
+    return _error(store, context, error.user_message())
+
+
+def _wrap_up(state, request, store, client, config, session_id, context, on_step,
+             limits, definitions):
+    """The step limit: one last call asking for a summary instead of more
+    tools, so the turn ends with an answer the user can act on -- and one the
+    context keeps -- rather than with an error."""
+    _log(config, f"Step limit ({limits['max_steps']}) reached for request "
+                 f"{request.get('request_id', '?')[:8]}")
+    if on_step:
+        on_step()
+    messages = _fit(store.to_llm_messages(context), state["scratch"], definitions,
+                    limits["budget_tokens"] - store.reserve_output_tokens)
+    messages.append({"role": "user", "content": STEP_LIMIT_NUDGE})
+    try:
+        reply = _ask(client, messages, definitions, state["model"], config, request)
+    except LLMError as error:
+        return _failed(state, store, session_id, context, config, request, error)
+
+    text = reply["text"].strip()
+    if not text:
+        text = "I reached the step limit before finishing."
+    note = (f"\n\n[Stopped after {limits['max_steps']} steps -- the step limit. "
+            "Ask to continue if there is more to do.]")
+    return _finish(state, store, session_id, context, text + note)
 
 
 def _finish(state, store, session_id, context, answer):

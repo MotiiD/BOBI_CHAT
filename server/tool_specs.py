@@ -19,7 +19,8 @@ TOOL_SPECS = {
     "read_file": {
         "description": (
             "Read a text file with line numbers, up to 2000 lines at a time. "
-            "Use offset to continue a long file."
+            "Use offset to continue a long file. The line numbers are for reference only: "
+            "they are not part of the file, so never copy them into edit_file."
         ),
         "parameters": {
             "path": {"type": "string", "description": "File, relative to the workspace."},
@@ -59,7 +60,7 @@ TOOL_SPECS = {
         ),
         "parameters": {
             "path": {"type": "string", "description": "File, relative to the workspace."},
-            "old_text": {"type": "string", "description": "The exact text to replace, copied from the file."},
+            "old_text": {"type": "string", "description": "The exact text to replace, copied from the file WITHOUT read_file's line numbers."},
             "new_text": {"type": "string", "description": "What to put in its place."},
         },
         "required": ["path", "old_text", "new_text"],

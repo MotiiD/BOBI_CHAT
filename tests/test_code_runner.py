@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -538,7 +539,7 @@ class TestReviewFindings(RunnerTestCase):
         sent, _ = self.start(api, call("write_file", path="new.txt", content="hi\n"))
         seen = []
 
-        def run_approved(*args):
+        def run_approved(*args, **hooks):
             seen.append(self.stored(sent)["pending_card"].get("started"))
             return tools.ToolResult(True, "ok", "ok")
 
@@ -583,13 +584,85 @@ class TestReviewFindings(RunnerTestCase):
         self.assertIsNone(reopened.approve(old["request_id"], "allow"))
 
 
+class TestRunningCommand(RunnerTestCase):
+    """The owner's report: a command printed its error and then sat there
+    until its 120 s timeout, with nothing to see and nothing to press."""
+
+    SLOW = "import sys, time; print('Error: it broke'); sys.stdout.flush(); time.sleep(60)"
+
+    def command(self):
+        return call("run_command", command=f'"{sys.executable}" -c "{self.SLOW}"', timeout=120)
+
+    def wait_until(self, test, seconds=15):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if test():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def running_step(self, api, sent):
+        steps = [b for b in self.message(api, sent)["blocks"] if b.get("running")]
+        return steps[0] if steps else None
+
+    def test_the_output_is_shown_while_it_runs_and_stop_ends_only_the_command(self):
+        api = self.make_api()
+        sent, _ = self.start(api, self.command(), call("list_dir", "after"))
+        api.approve(sent["request_id"], "allow")
+        self.assertTrue(self.wait_until(
+            lambda: "it broke" in ((self.running_step(api, sent) or {}).get("output") or "")))
+        self.assertIn("Running `", self.running_step(api, sent)["content"])
+        # The page got it as an update too.
+        live = [u for u in api.poll_response() if u.get("update")]
+        self.assertTrue(any(b.get("running") for u in live for b in u["message"]["blocks"]))
+
+        started = time.monotonic()
+        self.assertTrue(api.stop_command(sent["request_id"]))
+        api._runner.wait()
+        self.assertLess(time.monotonic() - started, 15)
+
+        results = self.results_sent()["tool_results"]
+        # The model gets what was printed, and the batch went on.
+        self.assertIn("Error: it broke", results[0]["output"])
+        self.assertIn("stopped the command", results[0]["output"])
+        self.assertEqual([r["call_id"] for r in results], ["c1", "after"])
+        blocks = self.message(api, sent)["blocks"]
+        self.assertFalse(any(b.get("running") for b in blocks))
+        step = [b for b in blocks if b.get("call_id") == "c1" and b["type"] == "tool"][0]
+        self.assertIn("stopped by you", step["content"])
+
+    def test_the_composer_stop_ends_a_running_command_too(self):
+        api = self.make_api()
+        sent, _ = self.start(api, self.command())
+        api.approve(sent["request_id"], "allow")
+        self.assertTrue(self.wait_until(lambda: self.running_step(api, sent) is not None))
+        started = time.monotonic()
+        stopped = api.cancel(sent["request_id"])
+        self.assertFalse(any(b.get("running") for b in stopped["blocks"]))
+        api._runner.wait()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(self.requests(), [])          # the turn is over: nothing sent
+
+    def test_stop_command_with_nothing_running(self):
+        api = self.make_api()
+        sent, _ = self.start(api, call("list_dir"))
+        self.assertFalse(api.stop_command(sent["request_id"]))
+        self.assertFalse(api.stop_command("unknown"))
+        self.assertFalse(self.make_api(code_mode=False).stop_command(sent["request_id"]))
+
+    def test_tool_output_on_screen_keeps_its_end(self):
+        block = code_runner.tool_block("run_command", "Ran", False, "start\n" + "x" * 20_000 + "\nTraceback: boom")
+        self.assertIn("Traceback: boom", block["output"])
+        self.assertTrue(block["output"].startswith("start"))
+
+
 class TestPieces(unittest.TestCase):
     def test_the_server_offers_exactly_the_tools_the_app_runs(self):
         self.assertEqual(_server_tool_specs().definitions(), tools.definitions())
 
     def test_tool_output_on_screen_is_capped(self):
         block = code_runner.tool_block("run_command", "Ran `x`", False, "y" * 10_000)
-        self.assertLessEqual(len(block["output"]), code_runner.TOOL_OUTPUT_SHOWN + 40)
+        self.assertLessEqual(len(block["output"]), code_runner.TOOL_OUTPUT_SHOWN + 60)
         self.assertEqual((block["type"], block["ok"]), ("tool", False))
 
     def test_an_approval_block_shows_only_what_the_page_needs(self):

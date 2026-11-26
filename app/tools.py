@@ -403,7 +403,8 @@ class Workspace:
         return "." if rel == "." else rel.replace("\\", "/")
 
     def environment(self):
-        """The environment a command runs with: this process's, minus secrets."""
+        """The environment a command runs with: this process's, minus secrets,
+        with PATH as a new Command Prompt would have it right now."""
         env = {}
         for name, value in os.environ.items():
             key = name.upper() if IS_WINDOWS else name
@@ -415,7 +416,53 @@ class Workspace:
             # Without this, cmd.exe runs a "git.bat" sitting in the workspace
             # in place of the real git -- and the approval card cannot show it.
             env["NoDefaultCurrentDirectoryInExePath"] = "1"
+            path_key = next((k for k in env if k.upper() == "PATH"), "Path")
+            env[path_key] = current_windows_path(env.get(path_key, ""))
         return env
+
+
+def _registry_path(root, subkey):
+    try:
+        import winreg
+
+        with winreg.OpenKey(root, subkey) as key:
+            value, kind = winreg.QueryValueEx(key, "Path")
+    except (ImportError, OSError):
+        return []
+    if not isinstance(value, str):
+        return []
+    if kind == getattr(winreg, "REG_EXPAND_SZ", 2):
+        value = winreg.ExpandEnvironmentStrings(value)
+    return [p for p in value.split(";") if p.strip()]
+
+
+def current_windows_path(process_path):
+    """PATH as a Command Prompt opened NOW would see it.
+
+    A process keeps the environment it was started with. BOBI is usually
+    started from Explorer, the installer or the launcher, so a folder added
+    to PATH afterwards -- Python, just installed -- is missing from every
+    command it runs, while a new cmd window finds it. The system PATH, then
+    the user's, are read fresh from the registry the way Windows builds a new
+    process's PATH; entries only this process has (a virtualenv it was
+    started from) are kept, after them.
+    """
+    try:
+        import winreg
+    except ImportError:
+        return process_path
+    fresh = (_registry_path(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+             + _registry_path(winreg.HKEY_CURRENT_USER, "Environment"))
+    if not fresh:
+        return process_path
+    seen, merged = set(), []
+    for entry in fresh + process_path.split(";"):
+        folded = os.path.normcase(entry.strip().rstrip("\\/"))
+        if folded and folded not in seen:
+            seen.add(folded)
+            merged.append(entry.strip())
+    return ";".join(merged)
 
 
 # -- Reading text --
@@ -789,18 +836,194 @@ def _plan_edit(real, path, old_text, new_text):
         new = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
 
     count = current.count(old)
-    if count == 0:
-        raise ToolError(
-            "old_text was not found in the file. Read the file again and copy the "
-            "text exactly, including indentation."
-        )
-    if count > 1:
-        raise ToolError(
-            f"old_text appears {count} times. Include more of the surrounding lines "
-            "so it matches exactly one place."
-        )
+    if count == 1:
+        after = current.replace(old, new, 1)
+    elif count > 1:
+        raise _ambiguous(count)
+    else:
+        # Not as written. Models get old_text wrong in a few predictable ways;
+        # each is tried in turn, and still only ever ONE place may match.
+        after = _edit_by_lines(current, old_text, new_text)
+        if after is None:
+            raise ToolError(_not_found(current, old_text))
     prefix = "\ufeff" if bom else ""
-    return prefix + current, prefix + current.replace(old, new, 1)
+    return prefix + current, prefix + after
+
+
+def _ambiguous(count):
+    return ToolError(
+        f"old_text appears {count} times. Include more of the surrounding lines "
+        "so it matches exactly one place."
+    )
+
+
+_NUMBERED = re.compile(r"^ *(\d+)(?:  |\t)")
+
+
+def _without_line_numbers(lines, consecutive):
+    """`lines` with read_file's "  12  " prefixes taken off, or None if they do
+    not all have one. For old_text the numbers must also run 1, 2, 3...: that
+    is what makes this a copy of read_file's output and not data that starts
+    with numbers."""
+    numbers, stripped = [], []
+    for line in lines:
+        if not line.strip():
+            stripped.append("")
+            continue
+        found = _NUMBERED.match(line)
+        if not found:
+            return None
+        numbers.append(int(found.group(1)))
+        stripped.append(line[found.end():])
+    if not numbers:
+        return None
+    if consecutive and numbers != list(range(numbers[0], numbers[0] + len(numbers))):
+        return None
+    return stripped
+
+
+def _trim_blank_ends(lines):
+    start, end = 0, len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return lines[start:end], start, len(lines) - end
+
+
+def _indent(line):
+    return line[:len(line) - len(line.lstrip(" \t"))]
+
+
+def _edit_by_lines(current, old_text, new_text):
+    """The edit, matched line by line where an exact match failed -- or None.
+
+    Tried in order, each needing exactly one match in the file:
+      1. old_text copied WITH read_file's line numbers (they are not in the
+         file); numbers in new_text are dropped too;
+      2. trailing spaces differing;
+      3. the whole block indented differently -- new_text is then shifted by
+         the same amount, so the file's own indentation is kept.
+    """
+    nl = _newline_of(current)
+    lines = current.split(nl)
+    want_all = old_text.replace("\r\n", "\n").split("\n")
+    new_all = new_text.replace("\r\n", "\n").split("\n")
+
+    attempts = [(want_all, new_all)]
+    numbered = _without_line_numbers(want_all, consecutive=True)
+    if numbered is not None:
+        # Numbers came along in old_text, so any in new_text did too -- line
+        # by line, since lines the model added have none.
+        attempts.insert(0, (numbered, [_NUMBERED.sub("", line, count=1) for line in new_all]))
+
+    for want_raw, new_raw in attempts:
+        want, lead, trail = _trim_blank_ends(want_raw)
+        if not want:
+            continue
+        new_lines = list(new_raw)
+        # The blank lines trimmed from old_text's ends come off new_text too,
+        # where new_text has them, so the lines around the edit are kept.
+        for _ in range(lead):
+            if new_lines and not new_lines[0].strip():
+                new_lines.pop(0)
+        for _ in range(trail):
+            if new_lines and not new_lines[-1].strip():
+                new_lines.pop()
+
+        for same in (_same_ignoring_trailing_space, _same_ignoring_indent):
+            spots = [i for i in range(len(lines) - len(want) + 1)
+                     if same(lines[i:i + len(want)], want) is not None]
+            if len(spots) > 1:
+                raise _ambiguous(len(spots))
+            if spots:
+                i = spots[0]
+                shift = same(lines[i:i + len(want)], want)
+                if shift:
+                    have, gave = shift
+                    new_lines = [have + line[len(gave):] if line.startswith(gave) else line
+                                 for line in new_lines]
+                replacement = [] if new_text == "" else new_lines
+                return nl.join(lines[:i] + replacement + lines[i + len(want):])
+    return None
+
+
+def _same_ignoring_trailing_space(have, want):
+    """() if the lines match but for trailing spaces, else None."""
+    if all(h.rstrip() == w.rstrip() for h, w in zip(have, want)):
+        return ()
+    return None
+
+
+def _same_ignoring_indent(have, want):
+    """(file indent, model indent) if every non-blank line matches once one
+    fixed indent is swapped for another -- the whole block shifted -- else
+    None."""
+    pair = None
+    for h, w in zip(have, want):
+        if not h.strip() and not w.strip():
+            continue
+        if h.strip() != w.strip():
+            return None
+        hi, wi = _indent(h), _indent(w)
+        # The common tail of the two indents is the block's own nesting;
+        # what is left in front is the shift.
+        k = 0
+        while k < min(len(hi), len(wi)) and hi[len(hi) - 1 - k] == wi[len(wi) - 1 - k]:
+            k += 1
+        this = (hi[:len(hi) - k], wi[:len(wi) - k])
+        if pair is None:
+            pair = this
+        elif this != pair:
+            return None
+    if pair is None or pair == ("", ""):
+        return None            # nothing to shift: the trailing-space check covers it
+    return pair
+
+
+def _not_found(current, old_text):
+    """The not-found error, with the part of the file that looks most like
+    old_text, exactly as it is now -- so the model can fix its old_text in
+    the next step without spending a round trip on read_file."""
+    message = ("old_text was not found in the file. Copy it exactly from the file, "
+               "including indentation, and without read_file's line numbers.")
+    lines = current.replace("\r\n", "\n").split("\n")
+    want = [w for w in old_text.replace("\r\n", "\n").split("\n")]
+    want, _, _ = _trim_blank_ends(want)
+    if not want or len(lines) > 20_000:
+        return message
+    want = [_NUMBERED.sub("", w, count=1) for w in want] \
+        if _without_line_numbers(want, consecutive=True) is not None else want
+
+    import difflib
+
+    first = next(w.strip() for w in want if w.strip())
+    scores = []
+    for i, line in enumerate(lines):
+        matcher = difflib.SequenceMatcher(None, first, line.strip(), autojunk=False)
+        if matcher.real_quick_ratio() >= 0.5 and matcher.quick_ratio() >= 0.5:
+            scores.append((matcher.ratio(), i))
+    if not scores:
+        return message
+    scores.sort(reverse=True)
+    target = "\n".join(w.strip() for w in want)
+    best, start = 0.0, None
+    for _, i in scores[:5]:
+        window = "\n".join(line.strip() for line in lines[i:i + len(want)])
+        ratio = difflib.SequenceMatcher(None, target, window, autojunk=False).ratio()
+        if ratio > best:
+            best, start = ratio, i
+    if start is None or best < 0.5:
+        return message
+    end = min(len(lines), start + len(want) + 2)
+    shown = lines[max(0, start - 2):end][:60]
+    text = "\n".join(line[:MAX_LINE_CHARS] for line in shown)
+    if len(text) > 4000:
+        text = text[:4000] + "\n...[cut]"
+    return (f"{message}\nThe closest text in the file now is at lines {max(0, start - 2) + 1}-"
+            f"{max(0, start - 2) + len(shown)} (shown exactly, without line numbers):\n"
+            f"-----\n{text}\n-----\n"
+            "If edits to this file keep failing, write the whole file with write_file instead.")
 
 
 def _write_atomic(real, text):
@@ -892,7 +1115,15 @@ def _command_timeout(value):
     return _number(value, COMMAND_DEFAULT_TIMEOUT, 1, COMMAND_MAX_TIMEOUT, "timeout")
 
 
-def run_command(ws, command, timeout=None):
+def run_command(ws, command, timeout=None, on_output=None, stop=None):
+    """Run one approved command line in the workspace.
+
+    `on_output(text)` (optional) is called about once a second with the
+    output so far -- the app shows it live. `stop` (optional, an Event) ends
+    the command early when set: the user's Stop. Either way the model gets
+    what was printed, so an error it shows can be acted on without waiting
+    out the timeout.
+    """
     command = _check_command(command)
     timeout = _command_timeout(timeout)
 
@@ -921,32 +1152,35 @@ def run_command(ws, command, timeout=None):
             _stop_everything(proc, job)
             return _failed("The command could not be started.", "Command could not start")
 
-    captured, dropped = bytearray(), [0]
-
-    def drain():
-        # Kept to a fixed size as it arrives: communicate() would hold
-        # everything a runaway command printed until it ended.
-        fd = proc.stdout.fileno()
-        while True:
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            room = COMMAND_CAPTURE_BYTES - len(captured)
-            if room > 0:
-                captured.extend(chunk[:room])
-            dropped[0] += max(0, len(chunk) - max(room, 0))
-
-    reader = threading.Thread(target=drain, name="bobi-command-output", daemon=True)
+    capture = _Capture()
+    reader = threading.Thread(target=capture.drain, args=(proc.stdout.fileno(),),
+                              name="bobi-command-output", daemon=True)
     reader.start()
 
-    timed_out = False
+    started = time.monotonic()
+    timed_out = stopped = False
+    shown = -1
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        while True:
+            try:
+                proc.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if stop is not None and stop.is_set():
+                stopped = True
+                break
+            if time.monotonic() - started >= timeout:
+                timed_out = True
+                break
+            if on_output is not None and capture.total != shown and \
+                    time.monotonic() - capture.reported_at >= 1.0:
+                shown = capture.total
+                capture.reported_at = time.monotonic()
+                try:
+                    on_output(capture.live_text())
+                except Exception:
+                    pass        # the display must never break the command
     finally:
         # Stops everything the command started, finished or not: a server it
         # launched in the background would otherwise keep running, holding
@@ -958,22 +1192,94 @@ def run_command(ws, command, timeout=None):
         pass
     reader.join(5)
 
-    output = _decode_output(bytes(captured)).strip()
-    if dropped[0]:
-        # First, not last: the result is cut to MAX_OUTPUT_CHARS, and a note
-        # at the end of a long output is the part that would be cut.
-        output = (f"[Only the first {COMMAND_CAPTURE_BYTES // 1024} KB of output was kept; "
-                  f"{dropped[0]} more bytes of output were not kept.]\n{output}")
+    output = capture.text()
     short = command.splitlines()[0][:80]
+    seconds = int(time.monotonic() - started)
+    if stopped:
+        return ToolResult(
+            False,
+            _cap_both_ends(f"The user stopped the command after {seconds} seconds. "
+                           f"What it printed until then:\n{output}".strip()),
+            f"Ran `{short}` (stopped by you after {seconds}s)",
+        )
     if timed_out:
         return ToolResult(
             False,
-            f"The command was stopped after {timeout} seconds.\n{output}".strip(),
+            _cap_both_ends(f"The command was stopped after {timeout} seconds.\n{output}".strip()),
             f"Ran `{short}` (stopped after {timeout}s)",
         )
     code = proc.returncode
     text = f"Exit code {code}\n{output}" if output else f"Exit code {code} (no output)"
-    return ToolResult(code == 0, text, f"Ran `{short}` (exit {code})")
+    return ToolResult(code == 0, _cap_both_ends(text), f"Ran `{short}` (exit {code})")
+
+
+COMMAND_HEAD_BYTES = 64 * 1024
+LIVE_OUTPUT_CHARS = 4_000
+
+
+class _Capture:
+    """A command's output, kept to a fixed size as it arrives: the first
+    COMMAND_HEAD_BYTES and the LAST bytes up to COMMAND_CAPTURE_BYTES in all.
+    The end matters most -- that is where an error and its traceback are --
+    and communicate() would hold everything a runaway command printed."""
+
+    def __init__(self):
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.dropped = 0
+        self.total = 0
+        self.reported_at = 0.0
+        self._lock = threading.Lock()
+        self._tail_room = COMMAND_CAPTURE_BYTES - COMMAND_HEAD_BYTES
+
+    def drain(self, fd):
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self._lock:
+                self.total += len(chunk)
+                room = COMMAND_HEAD_BYTES - len(self.head)
+                if room > 0:
+                    self.head.extend(chunk[:room])
+                    chunk = chunk[room:]
+                self.tail.extend(chunk)
+                extra = len(self.tail) - self._tail_room
+                if extra > 0:
+                    del self.tail[:extra]
+                    self.dropped += extra
+
+    def live_text(self):
+        """The end of what was printed so far, for the live view."""
+        with self._lock:
+            raw = bytes(self.head + self.tail) if not self.dropped else bytes(self.tail)
+        text = raw.decode("utf-8", errors="replace")
+        return text[-LIVE_OUTPUT_CHARS:]
+
+    def text(self):
+        with self._lock:
+            head, tail, dropped = bytes(self.head), bytes(self.tail), self.dropped
+        if not dropped:
+            return _decode_output(head + tail).strip()
+        # The note goes first: the result is later cut to MAX_OUTPUT_CHARS
+        # from the middle, and a note in the middle is what would be cut.
+        return (f"[{dropped} bytes of output were not kept: the start and the end are "
+                "shown.]\n" + _decode_output(head).strip()
+                + "\n...[bytes not kept]...\n" + _decode_output(tail).strip())
+
+
+def _cap_both_ends(text, limit=MAX_OUTPUT_CHARS):
+    """`text` cut to `limit` keeping its start AND its end -- a command's
+    error is usually the last thing it prints."""
+    if len(text) <= limit:
+        return text
+    head = limit // 5
+    tail = limit - head - 100
+    return (text[:head] + f"\n...[output cut: {len(text) - head - tail} characters in the "
+            "middle not shown]...\n" + text[-tail:])
 
 
 def _stop_everything(proc, job):
@@ -1125,7 +1431,8 @@ TOOLS = {
         "approval": False,
         "description": (
             f"Read a text file with line numbers, up to {READ_MAX_LINES} lines at a time. "
-            "Use offset to continue a long file."
+            "Use offset to continue a long file. The line numbers are for reference only: "
+            "they are not part of the file, so never copy them into edit_file."
         ),
         "parameters": {
             "path": {"type": "string", "description": "File, relative to the workspace."},
@@ -1171,7 +1478,7 @@ TOOLS = {
         ),
         "parameters": {
             "path": {"type": "string", "description": "File, relative to the workspace."},
-            "old_text": {"type": "string", "description": "The exact text to replace, copied from the file."},
+            "old_text": {"type": "string", "description": "The exact text to replace, copied from the file WITHOUT read_file's line numbers."},
             "new_text": {"type": "string", "description": "What to put in its place."},
         },
         "required": ["path", "old_text", "new_text"],
@@ -1273,12 +1580,14 @@ def run(ws, name, arguments):
     return _run(ws, name, arguments)
 
 
-def run_approved(ws, name, arguments, card):
+def run_approved(ws, name, arguments, card, on_output=None, stop=None):
     """Run a call the user allowed, after checking it is still what they saw.
 
     `card` is what preview() returned for this exact call. Refused if the call
     is not the one on the card, or -- for a write or edit -- if the file is no
-    longer what the diff was made from.
+    longer what the diff was made from. `on_output` and `stop` reach
+    run_command only (see there); they are the app's, never the model's --
+    _arguments() refuses any argument the tool does not list.
     """
     try:
         if not isinstance(card, dict) or card.get("kind") not in ("diff", "command"):
@@ -1297,13 +1606,14 @@ def run_approved(ws, name, arguments, card):
         return _failed(str(exc), f"{name}: {exc}")
     except Exception as exc:
         return _failed(f"{name} failed unexpectedly ({type(exc).__name__}).", f"{name} failed")
-    return _run(ws, name, arguments)
+    hooks = {"on_output": on_output, "stop": stop} if name == "run_command" else {}
+    return _run(ws, name, arguments, **hooks)
 
 
-def _run(ws, name, arguments):
+def _run(ws, name, arguments, **hooks):
     try:
         spec, arguments = _arguments(name, arguments)
-        return spec["run"](ws, **arguments)
+        return spec["run"](ws, **arguments, **hooks)
     except ToolError as exc:
         return _failed(str(exc), f"{name}: {exc}")
     except OSError as exc:

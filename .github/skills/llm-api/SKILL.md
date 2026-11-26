@@ -272,7 +272,7 @@ and far from its cause.
 | Rule | Why |
 |---|---|
 | `complete()` returns a non-empty string or raises | An empty reply is stored as an assistant turn and re-sent forever |
-| `complete_with_tools()` returns text, tool calls, or both -- never neither | Same reason; `parse_reply()` raises `bad_response` |
+| `complete_with_tools()` returns text, tool calls, or both -- never neither | Same reason; `parse_reply()` raises `empty_reply`, which the Code loop asks again once (with a nudge) before failing |
 | A tool call goes back in the next request exactly as the provider sent it | Providers attach their own fields (Gemini's thought signatures) and reject a request that drops them |
 | Never retry a read timeout | It doubles the user's wait for the same likely outcome; the model being slow is not a transient fault |
 | Never retry 4xx except 429 | The request is wrong; sending it again three times just makes it wrong three more times |
@@ -387,6 +387,7 @@ def extract_text(self, payload):
 | `server` | 5xx and anything unclassified | yes |
 | `request` | 400, 404, 405, 415, 422 | no |
 | `bad_response` | body is not JSON, or not the expected shape | no |
+| `empty_reply` | a tool-call reply with neither text nor a tool call (`parse_reply`). Gemini's thinking models send this when their hidden reasoning uses up `llm.max_tokens` -- keep that generous (16384) | no (the Code loop asks again once) |
 | `refused` | available for a content-filter refusal, if your API signals one | no |
 
 Add a kind by adding an entry to `LLMError.USER_MESSAGES`. A kind with no entry
@@ -440,7 +441,7 @@ for call in reply["tool_calls"]:
   `OpenAIClient._create()` are the one retry loop each client has; both
   entry points go through it.
 - `parse_reply()` (module level, shared) reads either client's reply. A reply
-  with neither text nor tool calls is `bad_response`, the tool-call
+  with neither text nor tool calls is `empty_reply`, the tool-call
   equivalent of "never return an empty string".
 - **`assistant_message` echoes the provider's tool calls unchanged.** Gemini
   attaches a thought signature to each call and rejects the next request if

@@ -73,11 +73,19 @@ def tool_block(name, summary, ok, output=""):
     """One step the model took: which tool, what it did, and what came back.
     `content` is the one-line summary, so a renderer that does not know this
     type still shows something sensible."""
-    output = str(output or "")
-    if len(output) > TOOL_OUTPUT_SHOWN:
-        output = output[:TOOL_OUTPUT_SHOWN] + f"\n...[{len(output) - TOOL_OUTPUT_SHOWN} more characters]"
     return {"type": "tool", "name": str(name or "tool"), "content": summary,
-            "ok": bool(ok), "output": output}
+            "ok": bool(ok), "output": _both_ends(str(output or ""))}
+
+
+def _both_ends(output):
+    """Output cut to TOOL_OUTPUT_SHOWN keeping its start AND its end: a
+    command's error is the last thing it prints."""
+    if len(output) <= TOOL_OUTPUT_SHOWN:
+        return output
+    head = TOOL_OUTPUT_SHOWN // 4
+    tail = TOOL_OUTPUT_SHOWN - head
+    return (output[:head] + f"\n...[{len(output) - head - tail} characters not shown]...\n"
+            + output[-tail:])
 
 
 def approval_block(card, call_id):
@@ -134,6 +142,7 @@ class CodeRunner:
         self._jobs = queue.Queue()
         self._thread = None
         self._start_lock = threading.Lock()
+        self._stops = {}           # (session_id, request_id) -> Event, while a command runs
 
     def submit(self, session_id, request_id):
         self._jobs.put((session_id, request_id))
@@ -196,7 +205,17 @@ class CodeRunner:
                     # Saved BEFORE it runs: if the app dies mid-command, the
                     # next start must not run it a second time unasked.
                     card["started"] = True
-                    api._save_session(session["session_id"])
+                    if call["name"] == "run_command":
+                        # Shown at once, and filled in as the command prints.
+                        command = (call["arguments"] or {}).get("command")
+                        short = command.splitlines()[0][:80] if isinstance(command, str) and command else ""
+                        step = tool_block(call["name"], f"Running `{short}`…" if short else "Running…",
+                                          True, "")
+                        step.update(running=True, call_id=call["id"])
+                        message["blocks"].append(step)
+                        api._changed(session, message, pending=request_id)
+                    else:
+                        api._save_session(session["session_id"])
 
             name, arguments = call["name"], call["arguments"]
             if ws is None:
@@ -213,7 +232,16 @@ class CodeRunner:
                     result = tools.ToolResult(False, "Error: this was approved for a different folder.",
                                               f"{name}: not run")
                 else:
-                    result = tools.run_approved(ws, name, arguments, card)
+                    stop = self._stop_switch(session_id, request_id)
+                    try:
+                        result = tools.run_approved(
+                            ws, name, arguments, card,
+                            on_output=lambda text, c=call["id"]: self._live(
+                                session_id, request_id, c, text),
+                            stop=stop,
+                        )
+                    finally:
+                        self._stop_switch(session_id, request_id, remove=True)
             elif not tools.needs_approval(name):
                 result = tools.run(ws, name, arguments)
             else:
@@ -246,10 +274,56 @@ class CodeRunner:
                     "output": hide_root(result.output, root),
                     "summary": hide_root(result.summary, root),
                 }
-                message["blocks"].append(tool_block(name, result.summary, result.ok, result.output))
+                _put_step(message, call["id"],
+                          tool_block(name, result.summary, result.ok, result.output))
                 api._changed(session, message, pending=request_id)
 
         with api._lock:
             if api._live_batch(session_id, request_id) is None:
                 return
             api._send_tool_results(session, message)
+
+    # -- A running command: live output and Stop --
+
+    def _stop_switch(self, session_id, request_id, remove=False):
+        """The Event that stops the command this batch is running."""
+        with self._start_lock:
+            key = (session_id, request_id)
+            if remove:
+                return self._stops.pop(key, None)
+            return self._stops.setdefault(key, threading.Event())
+
+    def stop_command(self, session_id, request_id):
+        """End the command this batch is running now, if any. Its output so
+        far becomes its result, and the batch goes on. True if one was."""
+        with self._start_lock:
+            event = self._stops.get((session_id, request_id))
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    def _live(self, session_id, request_id, call_id, text):
+        """Show the command's output so far in its running step."""
+        api = self._api
+        with api._lock:
+            found = api._live_batch(session_id, request_id)
+            if found is None:
+                return
+            session, message = found
+            for block in reversed(message["blocks"]):
+                if block.get("running") and block.get("call_id") == call_id:
+                    block["output"] = _both_ends(str(text or ""))
+                    api._changed(session, message, pending=request_id)
+                    return
+
+
+def _put_step(message, call_id, block):
+    """A finished step: in place of its "running" one if there is one."""
+    block["call_id"] = call_id
+    for i in range(len(message["blocks"]) - 1, -1, -1):
+        old = message["blocks"][i]
+        if old.get("running") and old.get("call_id") == call_id:
+            message["blocks"][i] = block
+            return
+    message["blocks"].append(block)

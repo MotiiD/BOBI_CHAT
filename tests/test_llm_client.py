@@ -778,10 +778,12 @@ class ToolCallTests:
         self.assertEqual(client.complete_with_tools(MESSAGES, TOOLS)["tool_calls"][0]["arguments"], {})
 
     def test_neither_text_nor_calls_is_an_error(self):
+        # Its own kind, so the agent loop can ask again once (thinking models
+        # send this when their reasoning used up max_tokens).
         client = self.make([(200, tool_body([], content="  "), {})])
         with self.assertRaises(LLMError) as caught:
             client.complete_with_tools(MESSAGES, TOOLS)
-        self.assertEqual(caught.exception.kind, "bad_response")
+        self.assertEqual(caught.exception.kind, "empty_reply")
 
     def test_the_same_retry_policy_applies(self):
         client = self.make([(503, "busy", {}), (200, tool_body([tool_call()]), {})])
@@ -840,10 +842,13 @@ class TestParseReply(unittest.TestCase):
         self.assertEqual(reply["tool_calls"][0]["name"], "")
 
     def test_garbage_is_a_bad_response(self):
-        for message in (None, "text", {"tool_calls": "nope"}, {"tool_calls": ["nope"]}, {}):
+        for message in (None, "text", {"tool_calls": "nope"}, {"tool_calls": ["nope"]}):
             with self.assertRaises(LLMError, msg=repr(message)) as caught:
                 parse_reply(message)
             self.assertEqual(caught.exception.kind, "bad_response")
+        with self.assertRaises(LLMError) as caught:
+            parse_reply({})
+        self.assertEqual(caught.exception.kind, "empty_reply")
 
     def test_only_known_fields_go_back_at_the_top_level(self):
         reply = parse_reply({"role": "assistant", "content": "hi", "refusal": None,

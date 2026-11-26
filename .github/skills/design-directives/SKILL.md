@@ -117,11 +117,18 @@ runs a tool, never parsed from model text and never sent by the server.
 | `name` | string | (required) | The tool, e.g. `read_file` |
 | `content` | string | (required) | One-line summary: "Read src/app.py, lines 1-120" |
 | `ok` | bool | `true` | False for a failed or denied call |
-| `output` | string | `""` | What the tool returned, cut at 4000 characters |
+| `output` | string | `""` | What the tool returned, cut to 4000 characters keeping its start AND its end (a command's error is printed last) |
+| `call_id` | string | (none) | Which of the batch's calls this is |
+| `running` | bool | (none) | A `run_command` still running: `output` is what it printed so far, updated about once a second |
 
 Renders as a quiet one-line row, a ✓/✕ mark, the tool name in mono, then the
 summary. With output it is a `<details class="tool-step">`, folded by default.
-A turn can take a dozen steps; they are the working-out, not the answer.
+A turn can take a dozen steps; they are the working-out, not the answer. The
+chat is redrawn on every update while tools run, so the page remembers which
+steps the user opened (`openSteps`, keyed by request and call) and reopens
+them. A `running` step is drawn open instead: a spinner, its live output kept
+scrolled to the end, and a **Stop** button (`Api.stop_command`) that ends the
+command now -- what it printed goes to the model and the batch carries on.
 
 ### `approval` (Code mode)
 A change waiting for the user. Made by the APP
